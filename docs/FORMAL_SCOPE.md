@@ -283,6 +283,7 @@ any change they could catch:
 | `check-kani-parity.sh` | Kani's extracted copies still match production |
 | `check-formal-trusted-assumptions.sh` | Every proof escape hatch is declared in the allowlist |
 | `check-proof-completion-markers.sh` | Zero `sorry` (Lean) and zero `Admitted` (Coq) |
+| `check-formal-e2e-coverage.sh` | Each family's production artifact and its formal counterpart both still exist |
 
 A narrow trigger on the parity guards is not a cheaper version of a wide one, it
 is a different claim. When these guards sat on the provers' allowlist, most of

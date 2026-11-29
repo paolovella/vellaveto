@@ -74,3 +74,10 @@ jobs:
 
       - name: Verify Lean/Coq proof completion markers
         run: bash formal/tools/check-proof-completion-markers.sh
+
+      # Reachable only through `make` until now, so it ran in no workflow at
+      # all -- the same way the parity guards were unreachable from most of the
+      # code they read, and for 117ms of runtime. It asserts that each family's
+      # production artifact and its formal counterpart both still exist.
+      - name: Verify end-to-end formal coverage anchors
+        run: bash formal/tools/check-formal-e2e-coverage.sh
