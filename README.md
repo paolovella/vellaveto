@@ -427,9 +427,9 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13121 |
-| SDK tests | 977 |
-| Total tests tracked by manifest | 14098 |
+| Rust tests | 13123 |
+| SDK tests | 1001 |
+| Total tests tracked by manifest | 14124 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
@@ -509,7 +509,17 @@ are hedged the way they are.
   being concrete about: the **entire dependency tree is trusted, not verified** — that
   document lists rustc/LLVM, tokio, serde, rustls, ring and others as assumed correct — and
   the Python, TypeScript, Go and Java SDKs are outside the reach of these Rust-based tools
-  altogether.
+  altogether. The one thing now tied across that boundary is the wire shape of `Verdict`:
+  a golden test in `vellaveto-types` pins the JSON serde actually emits, and each SDK has
+  fixtures asserting the same literals. That is a contract check, not verification.
+
+- **Only one payload type is checked across the language boundary.** The `Verdict` shape is
+  pinned on both sides, after the Python SDK was found raising `AttributeError` on every
+  deny because its own fixtures asserted a flat `{"verdict": "deny", "reason": ...}` shape
+  the server has never sent — so its suite stayed green while the deny path was broken. No
+  other request or response type has any cross-language check, the SDK test workflows still
+  trigger only on their own `sdk/<lang>/**` and not on server changes, and an SDK suite
+  passing says only that the SDK agrees with itself.
 
 ### Supply chain
 
@@ -821,12 +831,17 @@ See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for configuration details.
 
 ### SDKs
 
-| SDK | Path | Tests |
-|---|---|---|
-| Python (sync + async, LangChain, LangGraph, CrewAI, Google ADK, OpenAI Agents, Composio, Claude Agent, Strands, MS Agents) | [sdk/python/](sdk/python/) | 484 |
-| TypeScript | [sdk/typescript/](sdk/typescript/) | 122 |
-| Go | [sdk/go/](sdk/go/) | 129 |
-| Java | [sdk/java/](sdk/java/) | 120 |
+Per-SDK test counts used to sit in this table. All four had already drifted below the real
+suite sizes before this round touched them, which is the failure mode the project rule
+about restating counts exists to prevent. The generated evidence block above is the single
+source of truth for test totals.
+
+| SDK | Path |
+|---|---|
+| Python (sync + async, LangChain, LangGraph, CrewAI, Google ADK, OpenAI Agents, Composio, Claude Agent, Strands, MS Agents) | [sdk/python/](sdk/python/) |
+| TypeScript | [sdk/typescript/](sdk/typescript/) |
+| Go | [sdk/go/](sdk/go/) |
+| Java | [sdk/java/](sdk/java/) |
 
 ## Development
 

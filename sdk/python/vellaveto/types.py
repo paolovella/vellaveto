@@ -6,7 +6,7 @@ These types mirror the Rust types in vellaveto-types for interoperability.
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 
 
 class Verdict(Enum):
@@ -83,30 +83,91 @@ class EvaluationResult:
         SECURITY (FIND-SDK-002): Unknown verdict strings are mapped to DENY
         (fail-closed) instead of raising ValueError. A malicious or buggy server
         returning an unrecognized verdict must not crash the client.
-        """
-        verdict_str = data.get("verdict", "deny").lower()
-        try:
-            verdict = Verdict(verdict_str)
-        except ValueError:
-            verdict = Verdict.DENY
 
+        Accepts both wire shapes for ``verdict``. The server's ``Verdict`` is an
+        externally tagged serde enum, so what it actually sends is::
+
+            "Allow"
+            {"Deny": {"reason": "Path blocked by policy"}}
+            {"RequireApproval": {"reason": "needs operator"}}
+
+        The object form used to reach ``str.lower()`` and raise AttributeError,
+        which meant every deny and every approval request from a real server
+        crashed the client with an error that is not a VellavetoException, so
+        callers catching VellavetoException never saw it. The TypeScript, Go and
+        Java SDKs already parsed both shapes; this one was missed.
+
+        The nested ``reason`` is recovered too: it is the only place the server
+        puts it, so reading only a top-level ``reason`` silently dropped the
+        explanation for every denial. Top-level still wins when present, matching
+        the other three SDKs.
+        """
         # SECURITY (FIND-R99-001): Validate response field types to prevent
         # type confusion from malicious/buggy servers. Non-string values for
         # string fields are discarded (fail-closed) rather than propagated.
         def _str_or_none(val: Any) -> Optional[str]:
             return val if isinstance(val, str) else None
 
+        verdict, nested_reason = cls._parse_verdict(data.get("verdict"))
+
         raw_trace = data.get("trace")
         trace = raw_trace if isinstance(raw_trace, dict) else None
 
         return cls(
             verdict=verdict,
-            reason=_str_or_none(data.get("reason")),
+            reason=_str_or_none(data.get("reason")) or nested_reason,
             policy_id=_str_or_none(data.get("policy_id")),
             policy_name=_str_or_none(data.get("policy_name")),
             approval_id=_str_or_none(data.get("approval_id")),
             trace=trace,
         )
+
+    # Externally tagged serde variant names, mapped to this SDK's enum. Keys are
+    # matched exactly as the server emits them; the string form is matched
+    # case-insensitively because the server sends "Allow", not "allow".
+    _VERDICT_TAGS = {
+        "allow": Verdict.ALLOW,
+        "deny": Verdict.DENY,
+        "require_approval": Verdict.REQUIRE_APPROVAL,
+        "requireapproval": Verdict.REQUIRE_APPROVAL,
+    }
+
+    @classmethod
+    def _parse_verdict(cls, raw: Any) -> Tuple[Verdict, Optional[str]]:
+        """Resolve a wire verdict to (verdict, nested_reason).
+
+        Fail-closed in every branch that does not positively identify a verdict:
+        an unknown string, an unknown tag, a list, a number and None all give
+        DENY. That is the direction a security client must fail in, and it is
+        what the other three SDKs do.
+        """
+        if isinstance(raw, str):
+            return cls._VERDICT_TAGS.get(raw.strip().lower(), Verdict.DENY), None
+
+        if isinstance(raw, dict):
+            # An externally tagged enum carries EXACTLY one key. Anything else is
+            # not something the server can produce, so it is refused rather than
+            # resolved: picking a winner out of {"Allow": {}, "Deny": {...}} hands
+            # a hostile or compromised server an Allow, and dict order would decide
+            # which. Siblings had the same hole in three different flavours -- Go
+            # iterated a map (random order), TypeScript tested "Allow" first, Java
+            # took the first Jackson field -- so all four now require one key.
+            if len(raw) != 1:
+                return Verdict.DENY, None
+            tag, payload = next(iter(raw.items()))
+            if not isinstance(tag, str):
+                return Verdict.DENY, None
+            verdict = cls._VERDICT_TAGS.get(tag.strip().lower())
+            if verdict is None:
+                return Verdict.DENY, None
+            reason = None
+            if isinstance(payload, dict):
+                inner = payload.get("reason")
+                if isinstance(inner, str):
+                    reason = inner
+            return verdict, reason
+
+        return Verdict.DENY, None
 
 
 @dataclass

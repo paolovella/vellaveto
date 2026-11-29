@@ -36,6 +36,65 @@ fn test_verdict_all_variants() {
     }
 }
 
+/// Pins the exact JSON every SDK has to parse.
+///
+/// `Verdict` is an externally tagged serde enum, so a unit variant is a bare
+/// string and a struct variant is an object keyed by the variant name. Four
+/// SDKs decode this by hand, and three of them had to be taught the object
+/// form one at a time; the Python one was missed and raised AttributeError on
+/// every deny until it was fixed, because its own test fixtures asserted a
+/// flat `{"verdict": "deny", "reason": ...}` shape this type never produces.
+///
+/// A rename, a `#[serde(tag = ...)]`, a `rename_all`, or promoting `reason` to
+/// a sibling field all change these strings and all silently break the clients.
+/// This test is the tripwire: if it fails, the SDK decoders and their fixtures
+/// have to change in the same commit. The matching SDK-side cases live in
+/// `sdk/python/tests/test_types.py::TestServerWireVerdictShape`.
+#[test]
+fn test_verdict_wire_shape_is_externally_tagged() {
+    assert_eq!(
+        serde_json::to_string(&Verdict::Allow).unwrap(),
+        r#""Allow""#
+    );
+    assert_eq!(
+        serde_json::to_string(&Verdict::Deny {
+            reason: "Path blocked by policy".to_string(),
+        })
+        .unwrap(),
+        r#"{"Deny":{"reason":"Path blocked by policy"}}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&Verdict::RequireApproval {
+            reason: "needs operator".to_string(),
+        })
+        .unwrap(),
+        r#"{"RequireApproval":{"reason":"needs operator"}}"#
+    );
+}
+
+/// `Allow` is a bare string, not an object, and the distinction matters.
+///
+/// A client that assumes the object form for every variant mishandles `Allow`,
+/// and one that assumes the string form for every variant mishandles the other
+/// two. Both halves are asserted so neither can drift unnoticed.
+#[test]
+fn test_verdict_allow_is_a_string_and_others_are_objects() {
+    assert!(serde_json::to_value(Verdict::Allow).unwrap().is_string());
+    for v in [
+        Verdict::Deny {
+            reason: "r".to_string(),
+        },
+        Verdict::RequireApproval {
+            reason: "r".to_string(),
+        },
+    ] {
+        assert!(
+            serde_json::to_value(&v).unwrap().is_object(),
+            "struct variants must serialize as objects: {v:?}"
+        );
+    }
+}
+
 #[test]
 fn test_verdict_deny_unknown_fields() {
     let mut json = serde_json::to_value(Verdict::Deny {

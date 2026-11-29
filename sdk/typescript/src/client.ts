@@ -1518,6 +1518,10 @@ export class VellavetoClient {
 function extractVerdictReason(v: unknown): string | undefined {
   if (typeof v === "object" && v !== null && !Array.isArray(v)) {
     const obj = v as Record<string, unknown>;
+    // Single key only, for the same reason parseVerdict requires it: a verdict
+    // object with two tags is refused, not resolved, so it must not surface a
+    // reason either.
+    if (Object.keys(obj).length !== 1) return undefined;
     for (const key of ["Deny", "RequireApproval"]) {
       if (key in obj && typeof obj[key] === "object" && obj[key] !== null) {
         const inner = obj[key] as Record<string, unknown>;
@@ -1584,10 +1588,26 @@ function parseVerdict(v: unknown): Verdict {
     if (lower === "require_approval") return Verdict.RequireApproval;
   }
   // For object-style verdicts like { "Deny": { "reason": "..." } }
-  if (typeof v === "object" && v !== null) {
-    if ("Allow" in v) return Verdict.Allow;
-    if ("Deny" in v) return Verdict.Deny;
-    if ("RequireApproval" in v) return Verdict.RequireApproval;
+  //
+  // An externally tagged enum carries EXACTLY one key, so more than one is
+  // something the server cannot produce and is refused rather than resolved.
+  // Testing "Allow" first meant { "Allow": {}, "Deny": {...} } resolved to
+  // Allow every time, letting a hostile or compromised server smuggle an Allow
+  // past the enforcement point. The key count is checked before the tag so no
+  // ordering decides the outcome.
+  if (typeof v === "object" && v !== null && !Array.isArray(v)) {
+    const keys = Object.keys(v as Record<string, unknown>);
+    if (keys.length !== 1) return Verdict.Deny;
+    switch (keys[0]) {
+      case "Allow":
+        return Verdict.Allow;
+      case "Deny":
+        return Verdict.Deny;
+      case "RequireApproval":
+        return Verdict.RequireApproval;
+      default:
+        return Verdict.Deny;
+    }
   }
   return Verdict.Deny; // Fail-closed
 }

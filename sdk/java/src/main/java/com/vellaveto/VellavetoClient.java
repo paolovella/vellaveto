@@ -749,9 +749,14 @@ public class VellavetoClient implements AutoCloseable {
         if (verdictNode != null && verdictNode.isTextual()) {
             verdict = Verdict.fromString(verdictNode.asText());
         } else if (verdictNode != null && verdictNode.isObject()) {
-            var fields = verdictNode.fields();
-            if (fields.hasNext()) {
-                var entry = fields.next();
+            // An externally tagged enum carries EXACTLY one key, so more than
+            // one is something the server cannot produce and is refused rather
+            // than resolved. This used to take the first Jackson field, which
+            // follows document order, so {"Allow": {}, "Deny": {...}} resolved
+            // to Allow and let a hostile or compromised server smuggle an Allow
+            // past the enforcement point.
+            if (verdictNode.size() == 1) {
+                var entry = verdictNode.fields().next();
                 verdict = Verdict.fromString(entry.getKey());
                 JsonNode inner = entry.getValue();
                 if (inner.has("reason")) {

@@ -394,9 +394,23 @@ func parseVerdictField(raw json.RawMessage) (Verdict, string) {
 	}
 
 	// Try object form: {"Allow": {}} or {"Deny": {"reason": "..."}}
+	//
+	// An externally tagged enum carries EXACTLY one key, so more than one is
+	// something the server cannot produce and is refused rather than resolved.
+	// This loop used to return on the first key of a Go map, whose iteration
+	// order is randomised, so {"Allow": {}, "Deny": {...}} resolved to Allow on
+	// roughly half of runs -- a hostile or compromised server could smuggle an
+	// Allow past the enforcement point and the outcome would not even reproduce.
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err == nil {
+		if len(obj) != 1 {
+			return VerdictDeny, ""
+		}
 		for key, val := range obj {
+			// An unrecognised tag must not borrow Deny's reason string.
+			if ParseVerdict(key) == VerdictDeny && !strings.EqualFold(key, "deny") {
+				return VerdictDeny, ""
+			}
 			v := ParseVerdict(key)
 			var inner struct {
 				Reason string `json:"reason"`

@@ -1502,3 +1502,97 @@ describe("verifyAttestation - R260 type safety", () => {
     expect(VellavetoClient.verifyAttestation(makeAttestation({ scan_passes: "five" }), hmacKey)).toBe(false);
   });
 });
+
+
+/**
+ * The verdict shapes a real server actually sends.
+ *
+ * The server's `Verdict` is an externally tagged serde enum, so serde_json
+ * emits a bare string for the unit variant and an object keyed by the variant
+ * name for the others:
+ *
+ *   "Allow"
+ *   {"Deny": {"reason": "Path blocked by policy"}}
+ *   {"RequireApproval": {"reason": "needs operator"}}
+ *
+ * parseVerdict handled both shapes already, but nothing tested it: every other
+ * fixture in this file uses the flat {"verdict":"deny"} form the server never
+ * sends. The Python SDK was missing the object branch entirely and raised
+ * AttributeError on every deny, and its fixtures agreed with the client rather
+ * than the server, so its suite stayed green the whole time.
+ *
+ * These literals match vellaveto-types' golden test,
+ * test_verdict_wire_shape_is_externally_tagged, which pins the Rust side.
+ */
+describe("server wire verdict shapes", () => {
+  const ALLOW_WIRE = "Allow";
+  const DENY_WIRE = { Deny: { reason: "Path blocked by policy" } };
+  const APPROVAL_WIRE = { RequireApproval: { reason: "needs operator" } };
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+  });
+
+  it("parses the bare-string Allow the server sends", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ verdict: ALLOW_WIRE }));
+    const client = new VellavetoClient({ baseUrl: "http://localhost:8080" });
+    const r = await client.evaluate({ tool: "filesystem" });
+    expect(r.verdict).toBe(Verdict.Allow);
+  });
+
+  it("parses the object-form Deny and keeps the nested reason", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ verdict: DENY_WIRE }));
+    const client = new VellavetoClient({ baseUrl: "http://localhost:8080" });
+    const r = await client.evaluate({ tool: "filesystem" });
+    expect(r.verdict).toBe(Verdict.Deny);
+    // The nested reason is the only place the server puts it.
+    expect(r.reason).toBe("Path blocked by policy");
+  });
+
+  it("parses the object-form RequireApproval and keeps the nested reason", async () => {
+    mockFetch.mockResolvedValueOnce(
+      jsonResponse({ verdict: APPROVAL_WIRE, approval_id: "a-1" })
+    );
+    const client = new VellavetoClient({ baseUrl: "http://localhost:8080" });
+    const r = await client.evaluate({ tool: "filesystem" });
+    expect(r.verdict).toBe(Verdict.RequireApproval);
+    expect(r.reason).toBe("needs operator");
+    expect(r.approval_id).toBe("a-1");
+  });
+
+  /**
+   * A verdict object with more than one key must never resolve to Allow.
+   *
+   * An externally tagged enum carries exactly one key, so a server cannot
+   * legitimately send two. This used to test `"Allow" in v` first, so
+   * {"Allow": {}, "Deny": {...}} resolved to Allow every time and a hostile or
+   * compromised server could smuggle an Allow past the enforcement point. Key
+   * order is varied so an order-dependent implementation cannot pass.
+   */
+  it.each([
+    [{ Allow: {}, Deny: { reason: "x" } }],
+    [{ Deny: { reason: "x" }, Allow: {} }],
+    [{ Allow: {}, RequireApproval: { reason: "x" } }],
+    [{ Allow: {}, Junk: {} }],
+  ])("fails closed on an ambiguous multi-tag verdict %j", async (wire) => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ verdict: wire }));
+    const client = new VellavetoClient({ baseUrl: "http://localhost:8080" });
+    const r = await client.evaluate({ tool: "filesystem" });
+    expect(r.verdict).toBe(Verdict.Deny);
+  });
+
+  it.each([
+    [null],
+    [123],
+    [[]],
+    [["Deny"]],
+    ["denied_by_policy"],
+    [{}],
+    [{ Unknown: { reason: "x" } }],
+  ])("fails closed on an unrecognised verdict %j", async (wire) => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ verdict: wire }));
+    const client = new VellavetoClient({ baseUrl: "http://localhost:8080" });
+    const r = await client.evaluate({ tool: "filesystem" });
+    expect(r.verdict).toBe(Verdict.Deny);
+  });
+});
