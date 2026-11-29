@@ -254,8 +254,13 @@ These properties are covered by the test suite (8,972+ tests, 24 fuzz targets,
 
 ## Verification in CI
 
-Formal checks run in CI via `.github/workflows/formal-verification.yml`,
-triggered on `formal/**` path changes and weekly schedule:
+Formal checks run in CI across two workflows, split by cost rather than by
+subject.
+
+**The provers** run in `.github/workflows/formal-verification.yml`, on a weekly
+schedule and on an explicit path allowlist — `formal/**` plus the specific
+production modules whose algorithms the specs model. These jobs cost tens of
+minutes, so a narrow trigger is deliberate.
 
 | Tool | CI Job | Toolchain |
 |------|--------|-----------|
@@ -266,12 +271,42 @@ triggered on `formal/**` path changes and weekly schedule:
 | Verus | `verus` | Verus 0.2026.03.01 + Z3 4.12.5 |
 | Alloy | `alloy` | Alloy Analyzer JAR, version-pinned and SHA-256 verified |
 
-The CI also verifies zero `sorry` (Lean) and zero `Admitted` (Coq) markers.
+**The proof-to-production guards** run in `.github/workflows/formal-parity.yml`,
+on `formal/**` and `vellaveto-*/src/**`. These are grep-speed, and they are what
+ties a kernel to the code that ships, so they need a trigger wide enough to see
+any change they could catch:
 
-For local verification: `make formal` (all tools) or `make formal-tla`,
-`make formal-lean`, etc. for individual tools. The `make verify` target
-includes formal checks when tools are available and skips gracefully
-when they are not.
+| Guard | What it establishes |
+|-------|--------------------|
+| `check-parity-trigger-coverage.sh` | Every production file the parity guards read can start this workflow |
+| `check-verus-parity.sh` | Verus kernels still match the production entrypoints by symbol |
+| `check-kani-parity.sh` | Kani's extracted copies still match production |
+| `check-formal-trusted-assumptions.sh` | Every proof escape hatch is declared in the allowlist |
+| `check-proof-completion-markers.sh` | Zero `sorry` (Lean) and zero `Admitted` (Coq) |
+
+A narrow trigger on the parity guards is not a cheaper version of a wide one, it
+is a different claim. When these guards sat on the provers' allowlist, most of
+the production files `check-verus-parity.sh` reads could not start it, so editing
+`vellaveto-audit/src/merkle.rs` — the implementation the MERKLE kernels prove —
+started no formal job. `check-parity-trigger-coverage.sh` now fails by name if
+that reopens.
+
+Behavioural drift is guarded separately and was never on this allowlist: the
+`verus_spec_differential` modules execute a transcription of each Verus spec
+alongside the shipped function, and because they are `#[cfg(test)]` inside the
+production crates, `cargo test --workspace` in `ci.yml` runs them on every
+non-doc change.
+
+**The guards themselves** are mutation-tested by `formal/tools/guard-selftest.sh`,
+which breaks the tree one known way per guard family and asserts the responsible
+guard notices each time. A guard that cannot fail is worse than no guard, because
+it is believed.
+
+For local verification: `make formal` (all provers), `make formal-local`
+(storage-light guards), `make formal-parity-triggers`, `make formal-guard-selftest`,
+or `make formal-tla`, `make formal-lean`, etc. for individual tools. The
+`make verify` target includes formal checks when tools are available and skips
+gracefully when they are not.
 
 ---
 

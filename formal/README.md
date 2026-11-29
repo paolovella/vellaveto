@@ -1015,12 +1015,12 @@ The Verus core is the strongest verification layer.
 ### Refinement Artifact
 
 The protocol-to-implementation correspondence is documented explicitly in
-[`refinement/MCPPolicyEngine.md`](/home/paolo/.vella-workspace/sentinel/formal/refinement/MCPPolicyEngine.md).
+[`refinement/MCPPolicyEngine.md`](../formal/refinement/MCPPolicyEngine.md).
 This artifact defines:
 
 - the concrete-to-abstract projection from traced Rust evaluation to TLA state
 - named simulation obligations (`R-MCP-*`) instead of an implicit correspondence story
-- executable witness coverage in [`vellaveto-engine/tests/refinement_trace.rs`](/home/paolo/.vella-workspace/sentinel/vellaveto-engine/tests/refinement_trace.rs)
+- executable witness coverage in [`vellaveto-engine/tests/refinement_trace.rs`](../vellaveto-engine/tests/refinement_trace.rs)
 
 It is a refinement map with executable witnesses, not a machine-checked
 forward simulation proof.

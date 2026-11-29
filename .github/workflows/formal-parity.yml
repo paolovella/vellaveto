@@ -1,0 +1,76 @@
+name: Formal Parity
+
+# The proof-to-production guards, on a trigger wide enough to actually catch
+# drift.
+#
+# formal-verification.yml runs the provers -- TLA+ (13 specs), Kani (8 shards),
+# Verus, Coq, Lean -- and fires on a hand-maintained list of 14 paths, which is
+# right for jobs that cost tens of minutes. The parity guards are different:
+# they are grep-speed (all four finish in under three seconds together) and
+# their whole job is to notice when production code drifts away from the symbols
+# a kernel proves. Running those on the narrow list left 44 of the 68 production
+# files check-verus-parity.sh reads unable to start it -- editing
+# vellaveto-audit/src/merkle.rs, the implementation the MERKLE kernels prove,
+# started no formal job at all.
+#
+# A GitHub path filter is per-workflow, not per-job, so the cheap guards need
+# their own workflow to get their own trigger. That is what this is.
+#
+# The trigger is the single glob "vellaveto-*/src/**" rather than a list of the
+# eleven crates the guards currently read, deliberately: a list goes stale
+# silently the next time a kernel covers a new crate, and the job is cheap
+# enough that over-triggering costs nothing. check-parity-trigger-coverage.sh
+# still verifies the guarded files against this file's paths, so narrowing this
+# glob later fails loudly instead of going blind.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/formal-parity.yml"
+      - "formal/**"
+      - "vellaveto-*/src/**"
+  pull_request:
+    paths:
+      - ".github/workflows/formal-parity.yml"
+      - "formal/**"
+      - "vellaveto-*/src/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  parity:
+    name: "Proof ↔ Production Parity"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      # Run the coverage meta-guard first. If the guards below cannot be started
+      # by the files they read, their passing says nothing, so that is the
+      # result worth having before any of them runs.
+      - name: Verify the parity guards can run on the code they guard
+        run: bash formal/tools/check-parity-trigger-coverage.sh
+
+      - name: Verify Verus kernels still match production entrypoints
+        run: bash formal/tools/check-verus-parity.sh
+
+      # RUN_KANI_PARITY_TESTS=0 keeps this to the extraction diff, matching how
+      # formal-verification.yml invokes it; the harnesses themselves run there.
+      - name: Verify Kani extractions still match production
+        run: RUN_KANI_PARITY_TESTS=0 bash formal/tools/check-kani-parity.sh
+
+      - name: Verify explicit formal assumption inventory
+        run: bash formal/tools/check-formal-trusted-assumptions.sh
+
+      - name: Verify Lean/Coq proof completion markers
+        run: bash formal/tools/check-proof-completion-markers.sh
