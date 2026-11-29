@@ -298,10 +298,22 @@ alongside the shipped function, and because they are `#[cfg(test)]` inside the
 production crates, `cargo test --workspace` in `ci.yml` runs them on every
 non-doc change.
 
-**The guards themselves** are mutation-tested by `formal/tools/guard-selftest.sh`,
-which breaks the tree one known way per guard family and asserts the responsible
-guard notices each time. A guard that cannot fail is worse than no guard, because
-it is believed.
+**The guards themselves** are mutation-tested in
+`.github/workflows/formal-guard-selftest.yml`, which runs
+`formal/tools/guard-selftest.sh`. It breaks the tree one known way per guard
+family — capability containment replaced with `return true`, an audit counter
+wrapping instead of saturating, a Merkle proof side inverted, an unregistered
+`assume()`, a `sorry` smuggled into a Lean proof — and asserts the responsible
+guard notices each time. A case that reports success where drift was expected is
+a hole in the trusted base, not a passing test. A guard that cannot fail is worse
+than no guard, because it is believed.
+
+Its trigger is narrow because it is expensive, not because it is optional: the
+differential cases each run `cargo test` over a fresh export of the tree, so it
+fires on changes to the guards themselves, weekly, and on demand. "Mutation
+itself failed to apply" from that job is not a flake — each mutation is pinned to
+a specific line of source, so it means the line moved and the case no longer
+tests what it claims.
 
 For local verification: `make formal` (all provers), `make formal-local`
 (storage-light guards), `make formal-parity-triggers`, `make formal-guard-selftest`,

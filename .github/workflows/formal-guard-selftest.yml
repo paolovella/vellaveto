@@ -1,0 +1,83 @@
+name: Formal Guard Self-Test
+
+# Proves the formal guards can still fail.
+#
+# formal-parity.yml runs the guards; this runs the mutation harness that checks
+# the guards themselves. It breaks the tree one known way per guard family --
+# capability containment replaced with `return true`, an audit counter wrapping
+# instead of saturating, a Merkle proof side inverted, an unregistered
+# `assume()`, a `sorry` smuggled into a Lean proof -- and asserts the
+# responsible guard notices each time. A case that reports `pass` where `drift`
+# was expected is a hole in the trusted base, not a passing test.
+#
+# Until now nothing ran it: it was referenced by no workflow and no Makefile
+# target. A guard that cannot fail is worse than no guard, because it is
+# believed.
+#
+# Trigger is deliberately narrow because this is expensive, not because it is
+# optional. The differential cases each run cargo test over a fresh export of
+# the tree, so a cold run is well over an hour. It fires on changes to the
+# guards themselves, weekly, and on demand.
+#
+# Note on failure modes: "mutation itself failed to apply" is not a flake. Each
+# mutation is a perl substitution pinned to a specific line of production or
+# formal source, so that message means the pinned line moved and the case no
+# longer tests what it claims. Re-pin the case; do not retry it.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/formal-guard-selftest.yml"
+      - "formal/tools/**"
+      - "formal/trusted-assumptions.allowlist"
+  pull_request:
+    paths:
+      - ".github/workflows/formal-guard-selftest.yml"
+      - "formal/tools/**"
+      - "formal/trusted-assumptions.allowlist"
+  schedule:
+    # Weekly, an hour after the formal-verification sweep so the two do not
+    # contend for runners. Minute is jittered off the hour because most
+    # schedules land on :00 and queue behind each other.
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guard-selftest:
+    name: "Formal Guard Mutation Self-Test"
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The harness exports tracked + untracked-not-ignored files with
+          # `git ls-files -co`, which needs no history, only a working tree.
+          fetch-depth: 1
+
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          cache-on-failure: true
+
+      # The differential cases share one target directory so only the first
+      # pays a cold build. Kept inside the workspace so rust-cache actually
+      # caches it -- the script's default is under /tmp, which the cache does
+      # not reach, and a cold build per case would not finish.
+      - name: Run the guard mutation self-test
+        env:
+          DIFFERENTIAL_TARGET_DIR: ${{ github.workspace }}/target/guard-selftest
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: bash formal/tools/guard-selftest.sh
