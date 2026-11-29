@@ -146,9 +146,9 @@ formal-parity-triggers: ## Verify the parity guards can run on the code they gua
 
 # The mutation self-test for the guards themselves. Deliberately NOT part of
 # `formal`: it breaks the tree one way per case in temp copies and rebuilds
-# crates for the differential cases, so a cold run is over an hour, not
-# seconds. CI runs it in its own workflow, formal-guard-selftest.yml, on
-# changes under formal/tools/ and weekly.
+# crates for the differential cases, so a cold run is tens of minutes, not
+# seconds (~33 on four cores, measured). CI runs it in its own workflow,
+# formal-guard-selftest.yml, on changes under formal/tools/ and weekly.
 .PHONY: formal-guard-selftest
 formal-guard-selftest: ## Prove each formal guard still fails on the drift it claims to catch
 	bash formal/tools/guard-selftest.sh

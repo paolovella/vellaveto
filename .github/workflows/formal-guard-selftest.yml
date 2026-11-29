@@ -16,7 +16,8 @@ name: Formal Guard Self-Test
 #
 # Trigger is deliberately narrow because this is expensive, not because it is
 # optional. The differential cases each run cargo test over a fresh export of
-# the tree, so a cold run is well over an hour. It fires on changes to the
+# the tree. A cold local run was measured at ~33 minutes on four cores, which
+# is why the timeout below is 120 and not 30. It fires on changes to the
 # guards themselves, weekly, and on demand.
 #
 # Note on failure modes: "mutation itself failed to apply" is not a flake. Each
