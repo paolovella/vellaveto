@@ -186,6 +186,39 @@ done
 
 rm -f /tmp/vellaveto-claim-check-hits.txt
 
+# The README's cargo-vet exemption count must match supply-chain/config.toml.
+#
+# This is a self-critical claim -- "all N dependency entries are exemptions,
+# nobody has reviewed those crates' source" -- which makes a wrong N worse than
+# it looks: the number is the measure of how much is unreviewed. It had already
+# drifted, reading 650 in two places while the file held 649, and nothing
+# noticed because the count lives in prose rather than in the generated evidence
+# block.
+#
+# The count changes whenever a dependency is added, removed or re-blessed after
+# a version bump, so it will drift again unless something checks it. Deriving it
+# from the file is the check.
+vet_config="$PROJECT_DIR/supply-chain/config.toml"
+if [ ! -f "$vet_config" ]; then
+    fail "missing $vet_config"
+else
+    actual_exemptions="$(grep -c '^\[\[exemptions\.' "$vet_config" || true)"
+
+    # A grep that matches nothing would make the comparison below pass against
+    # whatever the README happens to say, so the extraction is asserted first.
+    if [ -z "$actual_exemptions" ] || [ "$actual_exemptions" -eq 0 ]; then
+        fail "parsed no exemption entries out of $vet_config (did its structure change?)"
+    else
+        claimed="$(grep -oE '\*\*[0-9]+\*\* dependency entries are \*exemptions\*' README.md \
+            | grep -oE '[0-9]+' | head -1 || true)"
+        if [ -z "$claimed" ]; then
+            fail "could not find the cargo-vet exemption count claim in README.md (was it reworded?)"
+        elif [ "$claimed" != "$actual_exemptions" ]; then
+            fail "README.md claims $claimed cargo-vet exemptions but supply-chain/config.toml holds $actual_exemptions"
+        fi
+    fi
+fi
+
 if [ "$failures" -ne 0 ]; then
     exit 1
 fi

@@ -524,9 +524,11 @@ are hedged the way they are.
 ### Supply chain
 
 - **`cargo-vet` is change-detection, not review.** `supply-chain/audits.toml` contains **zero
-  first-party audits**; all **650** dependency entries are *exemptions* pinned to an exact
+  first-party audits**; all **649** dependency entries are *exemptions* pinned to an exact
   version. What the gate actually enforces is that a new version must be re-blessed
-  deliberately — nobody has reviewed those crates' source.
+  deliberately — nobody has reviewed those crates' source. That number is checked against
+  `supply-chain/config.toml` by `scripts/check-claim-anchors.sh`, because it had already
+  drifted once: it read 650 while the file held 649.
 - **Two dependency surfaces have no first-party audit gate.** `dependency-audit.yml` gates
   npm (every discovered lockfile), Python build requirements and the Go modules, alongside
   the three Rust gates. `sdk/java` (maven) is not gated — OWASP dependency-check needs an
@@ -711,7 +713,7 @@ check is tracked in [docs/BOUNDARY_INVENTORY.md](docs/BOUNDARY_INVENTORY.md) Sec
 | Gap | Why it matters |
 |---|---|
 | Third-party security audit | Everything today is self-assessed. [OSTIF scope](docs/OSTIF_AUDIT_SCOPE.md) is an application, not a completed audit. |
-| First-party `cargo-vet` audits | 650 exemptions against an empty `audits.toml` means no dependency has been reviewed — the gate detects change, it does not vet. |
+| First-party `cargo-vet` audits | 649 exemptions against an empty `audits.toml` means no dependency has been reviewed — the gate detects change, it does not vet. |
 | A third-party gateway benchmarked on MCPSEC | We wrote the benchmark and the gateway. A number for someone else's gateway is what would make it a comparison. |
 
 ### Coverage
