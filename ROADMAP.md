@@ -739,16 +739,16 @@ Every phase above carries explicit regression and proof work. The platform shoul
 - Add proofs and executable checks for counterfactual escalation gates and semantic output-contract violations
 - Add an MCP attacker model for prompt injection that treats structural channel isolation and mediation guarantees as proof assumptions
 - Keep operator and audit surfaces aligned with new verdict types, quarantine paths, and containment transitions
-- Extend the SDK wire-contract check beyond `Verdict` and `EvaluationContext`. Those two are
-  now pinned on both sides -- golden tests in `vellaveto-types`, route-level tests in
-  `vellaveto-server`, fixtures in all four SDKs -- after both were found broken with green
-  SDK suites: the Python SDK raised `AttributeError` on every deny, and every SDK sent context
-  fields the server refuses, so no Python framework integration had ever received a policy
-  decision from a real server. Every other request and response type is still unchecked, and
-  the SDK test workflows still trigger only on their own `sdk/<lang>/**`, never on a
-  server-side serde change. A generated fixture consumed by all four suites is the shape of
-  the fix; until then, an end-to-end run of each SDK against a real server binary is the only
-  thing that catches this class, and nothing in CI does it.
+- Extend the SDK live-server contract to the rest of the API. `sdk-live-contract.yml` now runs
+  all four SDKs against a server built from the same commit, on SDK and server changes, and
+  the first run of it found a third batch of wire bugs (Go/TypeScript/Java simulator, config,
+  policy-list and approval methods). It covers only what `sdk/contract/live-cases.json`
+  lists, against `examples/default.toml`. Still unchecked: resolving an approval (separation
+  of duties needs a second API principal in the test setup); every method behind a subsystem
+  that config leaves off -- discovery, projector, metering, ZK audit, federation, SOC 2 and
+  DORA evidence -- which needs a second server config in the job; and Python's missing
+  simulator methods. A one-off probe with discovery, projector, metering and SOC 2 enabled
+  found the Python and Go methods agreeing with the server, but nothing keeps them that way.
 
 ---
 

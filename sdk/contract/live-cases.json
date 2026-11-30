@@ -1,0 +1,88 @@
+{
+  "_comment": "Shared expectations for the live-server contract tests in all four SDKs. The server under test is `vellaveto serve --config examples/default.toml` with VELLAVETO_API_KEY set; every expectation below follows from that file's policies. See sdk/contract/README.md.",
+  "evaluate": [
+    {
+      "name": "allow: file read",
+      "action": {"tool": "file", "function": "read", "parameters": {"path": "/tmp/notes.txt"}},
+      "verdict": "allow"
+    },
+    {
+      "name": "deny: credential path, with a reason",
+      "action": {"tool": "file", "function": "read", "parameters": {"path": "/home/u/.ssh/id_rsa"}},
+      "verdict": "deny",
+      "reason_contains": "Block credential files"
+    },
+    {
+      "name": "require_approval: destructive command, with an approval id",
+      "action": {"tool": "shell", "function": "exec", "parameters": {"command": "rm -rf /"}},
+      "verdict": "require_approval",
+      "reason_contains": "Require approval for destructive commands",
+      "approval_id": true
+    },
+    {
+      "name": "deny: default deny",
+      "action": {"tool": "shell", "function": "exec", "parameters": {"command": "ls"}},
+      "verdict": "deny",
+      "reason_contains": "Default deny"
+    },
+    {
+      "name": "allow: with agent and tenant context",
+      "action": {"tool": "file", "function": "read", "parameters": {"path": "/tmp/notes.txt"}},
+      "context": {"agent_id": "live-contract-agent", "tenant_id": "live-contract-tenant"},
+      "verdict": "allow"
+    },
+    {
+      "name": "deny: credential path with context",
+      "action": {"tool": "file", "function": "read", "parameters": {"path": "/srv/app/.env"}},
+      "context": {"agent_id": "live-contract-agent"},
+      "verdict": "deny",
+      "reason_contains": "Block credential files"
+    }
+  ],
+  "simulate": [
+    {
+      "name": "simulate allow",
+      "action": {"tool": "file", "function": "read", "parameters": {"path": "/tmp/notes.txt"}},
+      "verdict": "allow"
+    },
+    {
+      "name": "simulate deny, with a reason",
+      "action": {"tool": "file", "function": "read", "parameters": {"path": "/home/u/.ssh/id_rsa"}},
+      "verdict": "deny",
+      "reason_contains": "Block credential files"
+    },
+    {
+      "name": "simulate require_approval",
+      "action": {"tool": "shell", "function": "exec", "parameters": {"command": "git push --force"}},
+      "verdict": "require_approval",
+      "reason_contains": "Require approval for destructive commands"
+    }
+  ],
+  "batch": {
+    "actions": [
+      {"tool": "file", "function": "read", "parameters": {"path": "/tmp/notes.txt"}},
+      {"tool": "file", "function": "read", "parameters": {"path": "/home/u/.aws/credentials"}},
+      {"tool": "shell", "function": "exec", "parameters": {"command": "chmod -R 777 /srv"}}
+    ],
+    "verdicts": ["allow", "deny", "require_approval"]
+  },
+  "validate": {
+    "config": "[[policies]]\nname = \"live contract\"\ntool_pattern = \"*\"\nfunction_pattern = \"*\"\npolicy_type = \"Deny\"\n",
+    "valid": true,
+    "policy_count": 1
+  },
+  "diff": {
+    "before": "[[policies]]\nname = \"live contract\"\ntool_pattern = \"*\"\nfunction_pattern = \"*\"\npolicy_type = \"Deny\"\n",
+    "after": "[[policies]]\nname = \"live contract\"\ntool_pattern = \"*\"\nfunction_pattern = \"*\"\npolicy_type = \"Allow\"\npriority = 5\n",
+    "modified": ["live contract"]
+  },
+  "policies": {
+    "count": 7,
+    "types": {
+      "Block credential files": "Conditional",
+      "Allow file reads": "Allow",
+      "Default deny": "Deny"
+    }
+  },
+  "reload": {"count": 7}
+}

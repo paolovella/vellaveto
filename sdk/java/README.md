@@ -98,7 +98,7 @@ try {
 | `evaluate(action, context, trace)` | Evaluate a single action |
 | `evaluateOrRaise(action, context)` | Evaluate; throws on deny/approval |
 | `simulate(action, context)` | Evaluate with full trace via the simulator endpoint |
-| `batchEvaluate(actions, policyConfig)` | Evaluate multiple actions in a single request |
+| `batchEvaluate(actions, policyConfig)` | Evaluate multiple actions in a single request; `policyConfig` is optional TOML text (`null` = server policies) |
 
 ### Policy Management
 
@@ -106,8 +106,8 @@ try {
 |--------|-------------|
 | `listPolicies()` | List loaded policies |
 | `reloadPolicies()` | Trigger policy reload |
-| `validateConfig(config, strict)` | Validate a policy configuration without loading it |
-| `diffConfigs(before, after)` | Compare two policy configurations |
+| `validateConfig(config, strict)` | Validate a policy configuration, given as TOML text, without loading it |
+| `diffConfigs(before, after)` | Compare two policy configurations given as TOML text |
 
 ### Approval Management
 

@@ -1,8 +1,8 @@
 {
   "version": "7.0.0",
   "rustTests": 13129,
-  "sdkTests": 1018,
-  "totalTests": 14147,
+  "sdkTests": 1060,
+  "totalTests": 14189,
   "verusItems": 1046,
   "kaniHarnesses": 124,
   "tlaSpecs": 13,

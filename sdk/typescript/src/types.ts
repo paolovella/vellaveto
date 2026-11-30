@@ -79,6 +79,8 @@ export interface SimulateOptions {
 /** Response from the simulate endpoint. */
 export interface SimulateResponse {
   verdict: Verdict;
+  /** Deny or RequireApproval reason carried inside the server's verdict. */
+  reason?: string;
   trace: Record<string, unknown>;
   policies_checked: number;
   duration_us: number;
@@ -88,6 +90,8 @@ export interface SimulateResponse {
 export interface BatchResult {
   action_index: number;
   verdict: Verdict;
+  /** Deny or RequireApproval reason carried inside the server's verdict. */
+  reason?: string;
   trace?: Record<string, unknown>;
   error?: string;
 }

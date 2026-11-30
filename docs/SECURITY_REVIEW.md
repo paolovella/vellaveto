@@ -47,8 +47,8 @@ specification and five theorems that do not exist.
 | Evidence item | Count |
 |---|---:|
 | Rust tests | 13129 |
-| SDK tests | 1018 |
-| Total tests tracked by manifest | 14147 |
+| SDK tests | 1060 |
+| Total tests tracked by manifest | 14189 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |

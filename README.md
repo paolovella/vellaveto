@@ -428,8 +428,8 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 | Evidence item | Count |
 |---|---:|
 | Rust tests | 13129 |
-| SDK tests | 1018 |
-| Total tests tracked by manifest | 14147 |
+| SDK tests | 1060 |
+| Total tests tracked by manifest | 14189 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
@@ -513,18 +513,20 @@ are hedged the way they are.
   a golden test in `vellaveto-types` pins the JSON serde actually emits, and each SDK has
   fixtures asserting the same literals. That is a contract check, not verification.
 
-- **Only two payload types are checked across the language boundary.** The response
-  `Verdict` and the request `EvaluationContext` are pinned on both sides, by golden tests in
-  `vellaveto-types`, route-level tests in `vellaveto-server`, and matching fixtures in all
-  four SDKs. Both were found broken while their SDK suites were green, because those suites
-  mock HTTP and their fixtures agreed with the client rather than the server: the Python SDK
-  raised `AttributeError` on every deny, and every SDK put fields on the wire that the
-  server's `deny_unknown_fields` context refuses — which in Python meant every request
-  carrying any context was rejected with 422, so none of the nine framework integrations had
-  ever received a policy decision from a real server. No other request or response type has
-  a cross-language check, the SDK test workflows still trigger only on their own
-  `sdk/<lang>/**` and not on server changes, and an SDK suite passing says only that the SDK
-  agrees with itself.
+- **Only part of the SDK surface is checked against a real server.** Every SDK suite mocks
+  HTTP, so on its own it shows only that an SDK agrees with itself — and three separate wire
+  bugs shipped behind green suites that way. The Python SDK raised `AttributeError` on every
+  deny. Every SDK sent request-context fields the server refuses, so none of the nine Python
+  framework integrations had ever received a policy decision from a real server. And Go,
+  TypeScript and Java simulator, config-validation, policy-list and approval methods could
+  not parse what the server returns, or were refused outright. `sdk-live-contract.yml` now
+  builds the server and runs each SDK against it on SDK *and* server changes, from shared
+  expectations in `sdk/contract/live-cases.json`. It covers evaluate (all three verdicts,
+  with and without context), simulate, batch, config validate/diff, policy list and reload,
+  and pending approvals. It does not cover resolving an approval (the server's separation
+  of duties needs a second principal), methods behind subsystems `default.toml` leaves off
+  (discovery, projector, metering, ZK audit, federation, SOC 2/DORA evidence), or any type
+  outside that list; see `sdk/contract/README.md`.
 
 ### Supply chain
 

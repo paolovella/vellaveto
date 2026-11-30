@@ -252,8 +252,8 @@ func TestListPolicies(t *testing.T) {
 
 func TestReloadPolicies(t *testing.T) {
 	srv := testServer(t, "POST", "/api/policies/reload", 200, map[string]interface{}{
-		"count":  3,
-		"status": "ok",
+		"reloaded": 3,
+		"status":   "ok",
 	})
 	defer srv.Close()
 
@@ -305,7 +305,7 @@ func TestBatchEvaluate(t *testing.T) {
 	resp, err := c.BatchEvaluate(context.Background(), []Action{
 		{Tool: "read_file"},
 		{Tool: "exec"},
-	}, nil)
+	}, "")
 	if err != nil {
 		t.Fatalf("BatchEvaluate() error: %v", err)
 	}
@@ -326,7 +326,7 @@ func TestValidateConfig(t *testing.T) {
 	defer srv.Close()
 
 	c := mustNewClient(t, srv.URL)
-	resp, err := c.ValidateConfig(context.Background(), map[string]interface{}{"policies": []string{}}, false)
+	resp, err := c.ValidateConfig(context.Background(), "[[policies]]\nname = \"p\"\n", false)
 	if err != nil {
 		t.Fatalf("ValidateConfig() error: %v", err)
 	}
@@ -345,7 +345,7 @@ func TestDiffConfigs(t *testing.T) {
 	defer srv.Close()
 
 	c := mustNewClient(t, srv.URL)
-	resp, err := c.DiffConfigs(context.Background(), map[string]interface{}{}, map[string]interface{}{})
+	resp, err := c.DiffConfigs(context.Background(), "", "")
 	if err != nil {
 		t.Fatalf("DiffConfigs() error: %v", err)
 	}
@@ -1741,9 +1741,9 @@ func TestProjectSchema(t *testing.T) {
 
 func TestReloadPolicies_WithMessage(t *testing.T) {
 	srv := testServer(t, "POST", "/api/policies/reload", 200, map[string]interface{}{
-		"count":   5,
-		"status":  "reloaded",
-		"message": "5 policies loaded from config",
+		"reloaded": 5,
+		"status":   "reloaded",
+		"message":  "5 policies loaded from config",
 	})
 	defer srv.Close()
 
@@ -2062,7 +2062,7 @@ func TestSimulate_RejectsOversizedTool(t *testing.T) {
 
 func TestBatchEvaluate_RejectsEmptyTool(t *testing.T) {
 	c := mustNewClient(t, "http://localhost:1")
-	_, err := c.BatchEvaluate(context.Background(), []Action{{Tool: "valid"}, {}}, nil)
+	_, err := c.BatchEvaluate(context.Background(), []Action{{Tool: "valid"}, {}}, "")
 	if err == nil {
 		t.Fatal("BatchEvaluate() should reject action with empty Tool")
 	}
@@ -2077,7 +2077,7 @@ func TestBatchEvaluate_RejectsTooManyTargetPaths(t *testing.T) {
 	for i := range paths {
 		paths[i] = "/path"
 	}
-	_, err := c.BatchEvaluate(context.Background(), []Action{{Tool: "fs", TargetPaths: paths}}, nil)
+	_, err := c.BatchEvaluate(context.Background(), []Action{{Tool: "fs", TargetPaths: paths}}, "")
 	if err == nil {
 		t.Fatal("BatchEvaluate() should reject >100 TargetPaths")
 	}
@@ -2466,7 +2466,7 @@ func TestBatchEvaluate_RejectsOversizedParameters(t *testing.T) {
 	bigVal := strings.Repeat("x", 600000)
 	params := map[string]interface{}{"data": bigVal}
 	actions := []Action{{Tool: "test", Parameters: params}}
-	_, err := c.BatchEvaluate(context.Background(), actions, nil)
+	_, err := c.BatchEvaluate(context.Background(), actions, "")
 	if err == nil {
 		t.Fatal("BatchEvaluate() should reject action with parameters exceeding 512KB")
 	}

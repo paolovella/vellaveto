@@ -111,6 +111,7 @@ jobs:
             scripts/check-openapi-routes.sh \
             scripts/check-python-package.sh \
             scripts/check-claim-anchors.sh \
+            scripts/check-sdk-live-contract.sh \
             scripts/generate-evidence-manifest.sh \
             scripts/report-formal-tooling.sh \
             scripts/run-dependency-monitor.sh \
@@ -132,6 +133,13 @@ jobs:
 
       - name: Check Docker secure defaults
         run: bash scripts/check-docker-defaults.sh
+
+      # sdk-live-contract.yml is the only job that runs the SDKs against a real
+      # server; this fails if its triggers narrow or it could pass by skipping.
+      # It runs here because a change that narrows that workflow's paths can
+      # also stop that workflow from running on the change itself.
+      - name: Check SDK live-contract gate wiring
+        run: bash scripts/check-sdk-live-contract.sh
 
       - name: Check duplicate crate baseline
         run: bash scripts/check-cargo-duplicates.sh

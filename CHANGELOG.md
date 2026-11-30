@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### BREAKING CHANGES
+
+- **Go and Java: `ValidateConfig`/`validateConfig`, `DiffConfigs`/`diffConfigs` and the
+  `policyConfig` argument of `BatchEvaluate`/`batchEvaluate` now take TOML policy text**
+  (`string`/`String`) instead of a map. The server accepts only TOML text there and refused
+  the map with 422, so validate and diff could not succeed against any server; the only code
+  this breaks at compile time is code that was failing on every call. TypeScript already took
+  a string. Go's `BatchEvaluate` takes `""` for "use the server's policies"; Java takes `null`.
+
+### Fixed
+
+- **SDK methods that could not parse a real server's responses.** Found by running each SDK
+  against `vellaveto serve --config examples/default.toml` (see Added):
+  - Go `Simulate` and `BatchEvaluate` failed to decode every `Deny` and `RequireApproval`
+    verdict (`cannot unmarshal object into ... of type vellaveto.Verdict`), and returned
+    `"Allow"`, which is not equal to `VerdictAllow`. Both now use the strict one-key verdict
+    parser `Evaluate` uses, and carry the verdict's `Reason`.
+  - TypeScript `simulate()` and `batchEvaluate()` returned the raw `"Allow"` /
+    `{"Deny": {...}}` under the `Verdict` type, so the result never equalled `Verdict.Allow`
+    or `Verdict.Deny`. Normalized the same way, with `reason`.
+  - Go `ListPolicies` failed on every server with a conditional policy -- including the
+    default config -- because `policy_type` arrives as `{"Conditional": {...}}`. TypeScript
+    returned that object under a `string` type. Both now return the variant name, and refuse
+    an ambiguous one.
+  - Go and Java `ListPendingApprovals`/`listPendingApprovals` failed on every call, and
+    TypeScript returned the wrapper object under `Approval[]`, because the server wraps the
+    list as `{"approvals": [...], "count", "total", "truncated"}`. All three unwrap it, as
+    Python already did; a bare list is still accepted, and any other shape is an error rather
+    than an empty list.
+  - Go `ReloadPolicies().Count` was always 0, and TypeScript `reloadPolicies().count` always
+    `undefined`, because the server reports the count as `reloaded`. Go's own comment said the
+    field existed so callers could verify the reload.
+
+  None of these are on the enforcement path: `evaluate` was correct in all four SDKs. Each
+  passed its SDK's suite because the fixtures were written to match the client -- Go's
+  reload tests asserted a `count` field the server has never sent. Each fix comes with a test
+  that serves the payload captured from the real server, shown failing with the fix removed.
+
+### Added
+
+- **`sdk-live-contract.yml`: the four SDKs against a real server.** Builds the server from
+  the same commit, starts it with `examples/default.toml` and a random API key, and runs a
+  live test in each SDK against shared expectations in `sdk/contract/live-cases.json`:
+  evaluate (all three verdicts, with and without context), simulate, batch, config
+  validate/diff, policy list and reload, and pending approvals. Unlike the per-SDK workflows
+  it triggers on server crate changes too. The live tests skip without
+  `VELLAVETO_LIVE_URL`, but fail rather than skip under `VELLAVETO_LIVE_REQUIRED=1`, which the
+  workflow sets. `scripts/check-sdk-live-contract.sh`, run from `ci.yml`, fails if the
+  triggers narrow, a live test stops being run, or that flag is dropped. Run against the
+  Python SDK from before the two previous fixes, its live test fails with both the
+  `AttributeError` and the 422; the Go, TypeScript and Java live tests fail on this round's
+  bugs with the fixes removed. Not covered:
+  resolving an approval (separation of duties needs a second principal), and methods behind
+  subsystems the default config leaves off; see `sdk/contract/README.md`.
+
 ### Security
 
 - **No Python framework integration had ever received a policy decision from a real

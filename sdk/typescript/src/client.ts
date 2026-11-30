@@ -936,14 +936,37 @@ export class VellavetoClient {
   // Policy management
   // ────────────────────────────────────────────────────
 
-  /** List loaded policies. */
+  /** List loaded policies.
+   *
+   * `policy_type` is the variant name ("Allow", "Deny", "Conditional", ...). The
+   * server sends a conditional policy's type as `{"Conditional": {...}}`, which
+   * used to be returned as-is under a `string` type.
+   */
   async listPolicies(): Promise<PolicySummary[]> {
-    return this.request<PolicySummary[]>("GET", "/api/policies");
+    const raw = await this.request<unknown>("GET", "/api/policies");
+    if (!Array.isArray(raw)) {
+      throw new VellavetoError("malformed policy list: expected an array");
+    }
+    return raw.map((p) => {
+      if (typeof p !== "object" || p === null) {
+        throw new VellavetoError("malformed policy list entry");
+      }
+      const obj = p as Record<string, unknown>;
+      return { ...obj, policy_type: variantName(obj.policy_type) } as unknown as PolicySummary;
+    });
   }
 
-  /** Trigger a policy reload from the config file. */
-  async reloadPolicies(): Promise<{ count: number }> {
-    return this.request<{ count: number }>("POST", "/api/policies/reload");
+  /** Trigger a policy reload from the config file.
+   *
+   * The server reports the policy count as `reloaded`; `count` mirrors it, and
+   * used to be `undefined` because it was read from a field the server never sends.
+   */
+  async reloadPolicies(): Promise<{ count: number; reloaded: number; status: string }> {
+    const raw = await this.request<{ reloaded: number; status: string }>(
+      "POST",
+      "/api/policies/reload"
+    );
+    return { ...raw, count: raw.reloaded };
   }
 
   // ────────────────────────────────────────────────────
@@ -964,11 +987,19 @@ export class VellavetoClient {
     if (options?.context) {
       this.validateContext(options.context);
     }
-    return this.request<SimulateResponse>("POST", "/api/simulator/evaluate", {
+    const raw = await this.request<Record<string, unknown>>("POST", "/api/simulator/evaluate", {
       action,
       context: options?.context ? toWireContext(options.context) : undefined,
       policy_config: options?.policy_config,
     });
+    // The server's verdict is externally tagged ("Allow", {"Deny": {...}}); it
+    // used to be returned raw under the Verdict type, so it never equalled
+    // Verdict.Allow or Verdict.Deny.
+    return {
+      ...raw,
+      verdict: parseVerdict(raw.verdict),
+      reason: extractVerdictReason(raw.verdict),
+    } as unknown as SimulateResponse;
   }
 
   /** Batch-evaluate multiple actions.
@@ -993,10 +1024,22 @@ export class VellavetoClient {
         throw e;
       }
     }
-    return this.request<BatchResponse>("POST", "/api/simulator/batch", {
+    const raw = await this.request<BatchResponse>("POST", "/api/simulator/batch", {
       actions,
       policy_config: policyConfig,
     });
+    if (!raw || !Array.isArray(raw.results)) {
+      throw new VellavetoError("malformed batch response: no results list");
+    }
+    // Externally tagged verdicts, normalized as in simulate().
+    return {
+      ...raw,
+      results: raw.results.map((r) => ({
+        ...r,
+        verdict: parseVerdict(r.verdict),
+        reason: extractVerdictReason(r.verdict),
+      })),
+    };
   }
 
   /** Validate a policy configuration string. */
@@ -1022,9 +1065,20 @@ export class VellavetoClient {
   // Approvals
   // ────────────────────────────────────────────────────
 
-  /** List pending approvals. */
+  /** List pending approvals.
+   *
+   * The server wraps the list as `{approvals, count, total, truncated}`; this
+   * used to return that object under an `Approval[]` type. A bare list is still
+   * accepted, and any other shape throws rather than returning an empty list.
+   */
   async listPendingApprovals(): Promise<Approval[]> {
-    return this.request<Approval[]>("GET", "/api/approvals/pending");
+    const raw = await this.request<unknown>("GET", "/api/approvals/pending");
+    if (Array.isArray(raw)) return raw as Approval[];
+    if (typeof raw === "object" && raw !== null) {
+      const list = (raw as Record<string, unknown>).approvals;
+      if (Array.isArray(list)) return list as Approval[];
+    }
+    throw new VellavetoError("malformed pending approvals response: no approvals list");
   }
 
   /** Approve a pending approval by ID. */
@@ -1606,6 +1660,17 @@ function toWireContext(context: EvaluationContext): Record<string, string> {
   if (context.agent_id !== undefined) wire.agent_id = context.agent_id;
   if (context.tenant_id !== undefined) wire.tenant_id = context.tenant_id;
   return wire;
+}
+
+/** The variant name of a serde externally tagged enum: the string itself, or the
+ * single key of an object. Anything else throws rather than guessing. */
+function variantName(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (typeof v === "object" && v !== null && !Array.isArray(v)) {
+    const keys = Object.keys(v as Record<string, unknown>);
+    if (keys.length === 1) return keys[0];
+  }
+  throw new VellavetoError("malformed policy_type: expected one variant");
 }
 
 function parseVerdict(v: unknown): Verdict {

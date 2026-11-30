@@ -77,9 +77,9 @@ func main() {
 | `ListPolicies(ctx)` | List loaded policies |
 | `ReloadPolicies(ctx)` | Trigger policy reload |
 | `Simulate(ctx, action, context)` | Simulate with full trace |
-| `BatchEvaluate(ctx, actions, policyConfig)` | Batch evaluate up to 100 actions |
-| `ValidateConfig(ctx, config, strict)` | Validate policy configuration |
-| `DiffConfigs(ctx, before, after)` | Diff two policy configs |
+| `BatchEvaluate(ctx, actions, policyConfig)` | Batch evaluate up to 100 actions; `policyConfig` is optional TOML text (`""` = server policies) |
+| `ValidateConfig(ctx, config, strict)` | Validate a policy configuration given as TOML text |
+| `DiffConfigs(ctx, before, after)` | Diff two policy configs given as TOML text |
 | `ListPendingApprovals(ctx)` | List pending approvals |
 | `ApproveApproval(ctx, id)` | Approve by ID |
 | `DenyApproval(ctx, id)` | Deny by ID |

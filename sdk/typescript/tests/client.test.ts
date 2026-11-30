@@ -793,7 +793,7 @@ describe("VellavetoClient", () => {
   });
 
   test("reloadPolicies sends POST with no body", async () => {
-    mockFetch.mockResolvedValueOnce(jsonResponse({ count: 3 }));
+    mockFetch.mockResolvedValueOnce(jsonResponse({ reloaded: 3, status: "ok" }));
     await client.reloadPolicies();
     const call = mockFetch.mock.calls[0];
     expect(call[1].method).toBe("POST");

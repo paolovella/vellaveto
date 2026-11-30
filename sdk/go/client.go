@@ -578,7 +578,9 @@ func (c *Client) ListPolicies(ctx context.Context) ([]PolicySummary, error) {
 
 // ReloadPoliciesResponse is the response from a policy reload operation.
 type ReloadPoliciesResponse struct {
-	Count   int    `json:"count,omitempty"`
+	// Count is the number of policies loaded. The server reports it as
+	// "reloaded"; this field was tagged "count", so it was always 0.
+	Count   int    `json:"reloaded,omitempty"`
 	Status  string `json:"status,omitempty"`
 	Message string `json:"message,omitempty"`
 }
@@ -634,7 +636,11 @@ func (c *Client) Simulate(ctx context.Context, action Action, evalCtx *Evaluatio
 // SECURITY (FIND-R115-061): Validates parameters size per action, matching
 // Evaluate() parity. Without this, N actions each near 512KB bypass the
 // client-side parameters size guard.
-func (c *Client) BatchEvaluate(ctx context.Context, actions []Action, policyConfig map[string]interface{}) (*BatchResponse, error) {
+//
+// policyConfig is optional TOML policy text to evaluate against instead of the
+// server's loaded policies; pass "" to use the server's. It used to be a map,
+// which the server refuses with 422: it accepts only TOML text.
+func (c *Client) BatchEvaluate(ctx context.Context, actions []Action, policyConfig string) (*BatchResponse, error) {
 	for i := range actions {
 		if err := actions[i].Validate(); err != nil {
 			return nil, fmt.Errorf("vellaveto: action[%d]: %w", i, err)
@@ -655,8 +661,11 @@ func (c *Client) BatchEvaluate(ctx context.Context, actions []Action, policyConf
 	return &resp, nil
 }
 
-// ValidateConfig validates a policy configuration.
-func (c *Client) ValidateConfig(ctx context.Context, config map[string]interface{}, strict bool) (*ValidateResponse, error) {
+// ValidateConfig validates a policy configuration given as TOML text.
+//
+// It used to take a map, which the server refuses with 422 because it accepts
+// only TOML text, so it could not succeed against any server.
+func (c *Client) ValidateConfig(ctx context.Context, config string, strict bool) (*ValidateResponse, error) {
 	reqBody := ValidateRequest{
 		Config: config,
 		Strict: strict,
@@ -668,8 +677,10 @@ func (c *Client) ValidateConfig(ctx context.Context, config map[string]interface
 	return &resp, nil
 }
 
-// DiffConfigs compares two policy configurations.
-func (c *Client) DiffConfigs(ctx context.Context, before, after map[string]interface{}) (*DiffResponse, error) {
+// DiffConfigs compares two policy configurations given as TOML text.
+//
+// It used to take maps, which the server refuses with 422; see ValidateConfig.
+func (c *Client) DiffConfigs(ctx context.Context, before, after string) (*DiffResponse, error) {
 	reqBody := DiffRequest{
 		Before: before,
 		After:  after,
@@ -682,12 +693,34 @@ func (c *Client) DiffConfigs(ctx context.Context, before, after map[string]inter
 }
 
 // ListPendingApprovals returns all pending approval requests.
+//
+// The server wraps the list as {"approvals": [...], "count", "total",
+// "truncated"}. Decoding that straight into a slice failed on every call, so
+// this method had never returned a result from a real server. A bare list is
+// still accepted; any other shape is an error, never an empty result.
 func (c *Client) ListPendingApprovals(ctx context.Context) ([]Approval, error) {
-	var approvals []Approval
-	if err := c.doJSON(ctx, http.MethodGet, "/api/approvals/pending", nil, &approvals); err != nil {
+	var raw json.RawMessage
+	if err := c.doJSON(ctx, http.MethodGet, "/api/approvals/pending", nil, &raw); err != nil {
 		return nil, err
 	}
-	return approvals, nil
+	return pendingApprovalsFromResponse(raw)
+}
+
+func pendingApprovalsFromResponse(raw json.RawMessage) ([]Approval, error) {
+	var list []Approval
+	if err := json.Unmarshal(raw, &list); err == nil {
+		return list, nil
+	}
+	var wrapped struct {
+		Approvals *[]Approval `json:"approvals"`
+	}
+	if err := json.Unmarshal(raw, &wrapped); err != nil {
+		return nil, fmt.Errorf("vellaveto: decode pending approvals: %w", err)
+	}
+	if wrapped.Approvals == nil {
+		return nil, fmt.Errorf("vellaveto: decode pending approvals: response has no approvals list")
+	}
+	return *wrapped.Approvals, nil
 }
 
 // maxApprovalIDLength is the maximum allowed length for an approval ID.

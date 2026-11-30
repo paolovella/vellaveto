@@ -233,8 +233,14 @@ public class VellavetoClient implements AutoCloseable {
         return doJsonPost("/api/simulator/evaluate", body, new TypeReference<Map<String, Object>>() {});
     }
 
-    /** Evaluates multiple actions in a single request. */
-    public Map<String, Object> batchEvaluate(List<Action> actions, Map<String, Object> policyConfig)
+    /**
+     * Evaluates multiple actions in a single request.
+     *
+     * @param policyConfig optional TOML policy text to evaluate against instead of the
+     *     server's loaded policies, or {@code null} to use the server's. This used to be a
+     *     map, which the server refuses with 422: it accepts only TOML text.
+     */
+    public Map<String, Object> batchEvaluate(List<Action> actions, String policyConfig)
             throws VellavetoException {
         for (int i = 0; i < actions.size(); i++) {
             actions.get(i).validate();
@@ -246,17 +252,29 @@ public class VellavetoClient implements AutoCloseable {
         return doJsonPost("/api/simulator/batch", body, new TypeReference<Map<String, Object>>() {});
     }
 
-    /** Validates a policy configuration without loading it. */
-    public Map<String, Object> validateConfig(Map<String, Object> config, boolean strict) throws VellavetoException {
+    /**
+     * Validates a policy configuration, given as TOML text, without loading it.
+     *
+     * <p>This used to take a map, which the server refuses with 422 because it accepts only
+     * TOML text, so it could not succeed against any server.
+     */
+    public Map<String, Object> validateConfig(String config, boolean strict) throws VellavetoException {
+        Objects.requireNonNull(config, "config");
         Map<String, Object> body = new HashMap<>();
         body.put("config", config);
         if (strict) body.put("strict", true);
         return doJsonPost("/api/simulator/validate", body, new TypeReference<Map<String, Object>>() {});
     }
 
-    /** Compares two policy configurations. */
-    public Map<String, Object> diffConfigs(Map<String, Object> before, Map<String, Object> after)
+    /**
+     * Compares two policy configurations given as TOML text.
+     *
+     * <p>This used to take maps, which the server refuses with 422; see {@link #validateConfig}.
+     */
+    public Map<String, Object> diffConfigs(String before, String after)
             throws VellavetoException {
+        Objects.requireNonNull(before, "before");
+        Objects.requireNonNull(after, "after");
         Map<String, Object> body = new HashMap<>();
         body.put("before", before);
         body.put("after", after);
@@ -267,9 +285,32 @@ public class VellavetoClient implements AutoCloseable {
     // Approval Management
     // ═══════════════════════════════════════════════════════════════════════
 
-    /** Returns all pending approval requests. */
+    /**
+     * Returns all pending approval requests.
+     *
+     * <p>The server wraps the list as {@code {"approvals": [...], "count", "total",
+     * "truncated"}}. Decoding that straight into a list threw on every call, so this method
+     * had never returned a result from a real server. A bare list is still accepted; any
+     * other shape throws rather than returning an empty list.
+     */
     public List<Map<String, Object>> listPendingApprovals() throws VellavetoException {
-        return doJsonGet("/api/approvals/pending", new TypeReference<List<Map<String, Object>>>() {});
+        JsonNode raw = doJsonGet("/api/approvals/pending", new TypeReference<JsonNode>() {});
+        return pendingApprovalsFromResponse(raw);
+    }
+
+    List<Map<String, Object>> pendingApprovalsFromResponse(JsonNode raw) throws VellavetoException {
+        JsonNode list = raw;
+        if (raw != null && raw.isObject()) {
+            list = raw.get("approvals");
+        }
+        if (list == null || !list.isArray()) {
+            throw new VellavetoException("vellaveto: decode pending approvals: response has no approvals list");
+        }
+        try {
+            return mapper.convertValue(list, new TypeReference<List<Map<String, Object>>>() {});
+        } catch (IllegalArgumentException e) {
+            throw new VellavetoException("vellaveto: decode pending approvals: " + e.getMessage());
+        }
     }
 
     /** Approves a pending approval by ID. */
