@@ -94,13 +94,24 @@ func (a *Action) Validate() error {
 	return nil
 }
 
-// EvaluationContext provides session and identity context for policy evaluation.
+// EvaluationContext provides identity context for policy evaluation.
+//
+// The server's evaluate and simulate endpoints are stateless. Their
+// EvaluationContext is deny_unknown_fields and keeps only agent_id from a
+// client, so AgentID is the field that affects evaluation; TenantID is sent but
+// the server takes the tenant from its own middleware.
 type EvaluationContext struct {
-	SessionID string                 `json:"session_id,omitempty"`
-	AgentID   string                 `json:"agent_id,omitempty"`
-	TenantID  string                 `json:"tenant_id,omitempty"`
-	CallChain []string               `json:"call_chain,omitempty"`
-	Metadata  map[string]interface{} `json:"metadata,omitempty"`
+	// Deprecated: not sent. The server has no session tracking and its
+	// EvaluationContext refuses a session_id field. Setting this logs a warning.
+	SessionID string `json:"-"`
+	AgentID   string `json:"agent_id,omitempty"`
+	TenantID  string `json:"tenant_id,omitempty"`
+	// Deprecated: not sent. The server's call_chain holds structured entries,
+	// not strings, and it discards any client-supplied chain regardless.
+	CallChain []string `json:"-"`
+	// Deprecated: not sent. The server's EvaluationContext has no metadata field
+	// and refuses one. Setting this logs a warning.
+	Metadata map[string]interface{} `json:"-"`
 }
 
 // EvaluateRequest is the JSON body sent to POST /api/evaluate.

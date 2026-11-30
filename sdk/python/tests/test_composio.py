@@ -7,6 +7,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from .conftest import assert_request_context_wire_safe
+
 from vellaveto.client import PolicyDenied, ApprovalRequired, VellavetoClient
 from vellaveto.composio.extractor import normalize_slug_to_tool_function, extract_targets
 from vellaveto.composio.modifiers import (
@@ -217,7 +219,6 @@ class TestBeforeExecuteModifier:
         client = VellavetoClient()
         modifier = create_before_execute_modifier(
             client=client,
-            session_id="test-session",
             agent_id="test-agent",
             **kwargs,
         )
@@ -281,8 +282,8 @@ class TestBeforeExecuteModifier:
         assert body["tool"] == "github"
         assert body["function"] == "create_issue"
         assert "https://github.com/org/repo" in body["target_domains"]
-        assert body["context"]["session_id"] == "test-session"
-        assert body["context"]["agent_id"] == "test-agent"
+        # session_id used to be sent here and got the request refused.
+        assert assert_request_context_wire_safe(body) == {"agent_id": "test-agent"}
         client.close()
 
     def test_tool_scope_filter(self):
@@ -290,7 +291,6 @@ class TestBeforeExecuteModifier:
         client = VellavetoClient()
         modifier = create_before_execute_modifier(
             client=client,
-            session_id="test-session",
             tools=["GITHUB_CREATE_ISSUE"],
         )
         # This tool is NOT in the scope list — should pass through without API call
@@ -315,8 +315,12 @@ class TestBeforeExecuteModifier:
 
         requests = httpx_mock.get_requests()
         body_b = json.loads(requests[1].content)
-        # Call chain contains normalized tool_name/function_name (FIND-COMPOSIO-007)
-        assert body_b["context"]["call_chain"] == ["tool/a"]
+        # The tracker still records normalized tool_name/function_name locally
+        # (FIND-COMPOSIO-007)...
+        assert tracker.copy() == ["tool/a", "tool/b"]
+        # ...but no longer sends it: a list-of-strings call_chain is refused by
+        # the server, which discards any client chain regardless.
+        assert "call_chain" not in assert_request_context_wire_safe(body_b)
         client.close()
 
     # ── Adversarial: modifier edge cases ──
@@ -706,7 +710,7 @@ class TestComposioGuard:
             json={"verdict": "allow"},
         )
         client = VellavetoClient()
-        guard = ComposioGuard(client, session_id="s1", agent_id="a1")
+        guard = ComposioGuard(client, agent_id="a1")
         modifier = guard.before_execute_modifier()
 
         params = {"arguments": {"text": "hello"}}
@@ -730,7 +734,7 @@ class TestComposioGuard:
             json={"verdict": "allow"},
         )
         client = VellavetoClient()
-        guard = ComposioGuard(client, session_id="s1", scan_responses=False)
+        guard = ComposioGuard(client, scan_responses=False)
 
         mock_composio = MagicMock()
         mock_composio.tools.execute.return_value = {
@@ -787,11 +791,14 @@ class TestComposioGuard:
 
         guard.reset_session()
 
-        # After reset, call chain in the next request should be empty
+        # Reset clears the locally tracked chain. It used to be observed on the
+        # wire, but the chain is no longer sent, so assert the tracker itself.
+        assert len(guard._tracker) == 0
         modifier("TOOL_C", "", {"arguments": {}})
+        assert guard._tracker.copy() == ["tool/c"]
         requests = httpx_mock.get_requests()
         body_c = json.loads(requests[2].content)
-        assert body_c["context"]["call_chain"] == []
+        assert "call_chain" not in assert_request_context_wire_safe(body_c)
         client.close()
 
     def test_standalone_execute_response_scan_blocks(self, httpx_mock):
@@ -922,9 +929,14 @@ class TestComposioGuard:
             arguments={},
         )
 
+        # A fail-open call must not poison the locally tracked chain. This used to
+        # be observed on the wire, but the chain is no longer sent.
+        # Exact, with a positive control: GOOD_TOOL must be there, so this cannot
+        # pass because nothing was tracked at all.
+        assert guard._tracker.copy() == ["GOOD_TOOL"]
         requests = httpx_mock.get_requests()
         body_2 = json.loads(requests[1].content)
-        assert "UNEVALUATED_TOOL" not in body_2["context"]["call_chain"]
+        assert "call_chain" not in assert_request_context_wire_safe(body_2)
         client.close()
 
     def test_scan_responses_false_after_modifier_noop(self):

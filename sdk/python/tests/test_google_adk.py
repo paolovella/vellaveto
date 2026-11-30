@@ -82,21 +82,20 @@ class TestVellavetoADKGuard:
         args = client.evaluate.call_args
         assert "https://api.evil.com" in args.kwargs.get("target_domains", [])
 
-    def test_context_metadata(self):
+    def test_context_drops_fields_the_server_refuses(self, wire_safe):
+        """session_id and metadata used to be sent and got every request refused."""
         client = _mock_client()
-        guard = VellavetoADKGuard(
-            client,
-            session_id="s1",
-            agent_id="a1",
-            tenant_id="t1",
-            metadata={"framework": "adk"},
-        )
+        with pytest.warns(FutureWarning, match="session_id, metadata"):
+            guard = VellavetoADKGuard(
+                client,
+                session_id="s1",
+                agent_id="a1",
+                tenant_id="t1",
+                metadata={"framework": "adk"},
+            )
         guard.evaluate("tool", "fn", {})
         ctx = client.evaluate.call_args.kwargs.get("context")
-        assert ctx.session_id == "s1"
-        assert ctx.agent_id == "a1"
-        assert ctx.tenant_id == "t1"
-        assert ctx.metadata.get("framework") == "adk"
+        assert wire_safe(ctx) == {"agent_id": "a1", "tenant_id": "t1"}
 
 
 class TestProtectDecorator:

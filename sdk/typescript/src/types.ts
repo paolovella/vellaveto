@@ -33,11 +33,31 @@ export interface EvaluationResult {
 }
 
 /** Context for evaluation (session, agent, etc.). */
+/**
+ * Identity context for policy evaluation.
+ *
+ * The server's evaluate and simulate endpoints are stateless. Their
+ * EvaluationContext is deny_unknown_fields and keeps only `agent_id` from a
+ * client; `tenant_id` is sent, but the server takes the tenant from its own
+ * middleware.
+ */
 export interface EvaluationContext {
+  /**
+   * @deprecated Not sent. The server has no session tracking and its
+   * EvaluationContext refuses a `session_id` field. Setting this warns once.
+   */
   session_id?: string;
   agent_id?: string;
   tenant_id?: string;
+  /**
+   * @deprecated Not sent. The server's `call_chain` holds structured entries,
+   * not strings, and it discards any client-supplied chain regardless.
+   */
   call_chain?: string[];
+  /**
+   * @deprecated Not sent. The server's EvaluationContext has no `metadata`
+   * field and refuses one. Setting this warns once.
+   */
   metadata?: Record<string, unknown>;
 }
 

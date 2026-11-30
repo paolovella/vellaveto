@@ -9,6 +9,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **No Python framework integration had ever received a policy decision from a real
+  server.** The server's `EvaluationContext` is `deny_unknown_fields` and keeps only
+  `agent_id` from a client. The Python SDK's `EvaluationContext.to_dict()` always emitted
+  `session_id: null` and `metadata: {}`, so every request carrying any context -- even a bare
+  `EvaluationContext()` -- was rejected with `422 Unprocessable Entity`. All nine
+  integrations (LangChain, LangGraph, CrewAI, Google ADK, OpenAI Agents, Composio, Claude
+  Agent, Strands, Microsoft Agents) build one on every call. Reproduced against a running
+  server binary: with defaults, integrations either denied every tool call ("Policy
+  evaluation unavailable") or surfaced the raw 422, so the actual policies -- including the
+  default credential-file block -- never ran. With the documented `fail_closed=False`
+  option, Composio **allowed a read of `~/.ssh/id_rsa`**, because the 422 was taken as
+  "evaluation unavailable, proceed".
+
+  Go, TypeScript and Java had the same defect when a caller set `session_id`, `metadata`
+  or a non-empty `call_chain` (Java also sent an empty `metadata` map, which `NON_NULL` does
+  not omit), and the TypeScript Claude Agent integration added `metadata` unconditionally,
+  so it too was refused on every call. All four SDKs now send only `agent_id` and
+  `tenant_id`; the other three fields stay on the types for compatibility, are not sent,
+  and warn once when a caller sets them. Integrations warn only for what the caller
+  supplied, never for their own bookkeeping, and in Python that is enforced by treating the
+  warning as an error under test. Strands and Microsoft Agents keep `session_id` unwarned,
+  because it still feeds the Bedrock guardrail config and the tracing span respectively.
+
+  The SDK suites stayed green throughout because they mock HTTP and their fixtures
+  asserted the refused shape: twenty Python tests, plus one each in Go, TypeScript and Java,
+  checked that these fields were sent. They now assert the opposite, and new golden and
+  route-level tests in `vellaveto-types` and `vellaveto-server` pin the contract from the
+  server side.
+
+- **All four SDKs resolved an ambiguous verdict object to `Allow`.** For
+  `{"Allow": {}, "Deny": {...}}`, Go iterated a map (random order), TypeScript tested
+  `"Allow"` first, and Java took the first JSON field -- so a hostile or compromised server
+  could get an `Allow` past the enforcement point. An externally tagged enum carries exactly
+  one key, so all four now require exactly one recognised key and fail closed otherwise.
+
+- **The Python SDK raised `AttributeError` on every `Deny` and `RequireApproval`.** The
+  server serializes `Verdict` as an externally tagged enum (`{"Deny": {"reason": ...}}`),
+  and the client called `.lower()` on it. That is not a `VellavetoException`, so callers
+  catching one never saw it, and the nested `reason` -- the only place the server puts it --
+  was dropped. TypeScript, Go and Java already parsed the object form.
+
+- **`curve25519-dalek` 5.0.0 -> 5.1.0 for RUSTSEC-2026-0620** (AVX-512 backend scalar
+  multiplication). Only the AVX-512 backend is affected and nothing here opts into it, so
+  the Ed25519 signing it reaches was not producing wrong results; the bump keeps the gate
+  green because the dependency is patched rather than because the bug was argued
+  unreachable.
+
 - **Audit redaction was silently replacing UUID identifiers with `[REDACTED]`.** The
   credit-card pattern is `\b(?:\d[ -]*?){13,19}\b` — 13 to 19 digits with spaces or hyphens
   between them — with a Luhn post-filter. A canonical UUID's first three groups are 16

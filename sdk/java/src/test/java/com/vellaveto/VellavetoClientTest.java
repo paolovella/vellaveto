@@ -1039,9 +1039,12 @@ class VellavetoClientTest {
                 "sess-1", "agent-1", "tenant-1",
                 Arrays.asList("a", "b"), null);
         String json = MAPPER.writeValueAsString(ctx);
-        assertTrue(json.contains("\"session_id\":\"sess-1\""));
+        // This used to assert session_id and call_chain were serialized. The
+        // server's EvaluationContext refuses both (422), so they no longer are.
+        assertFalse(json.contains("session_id"), json);
+        assertFalse(json.contains("call_chain"), json);
         assertTrue(json.contains("\"agent_id\":\"agent-1\""));
-        assertTrue(json.contains("\"call_chain\":[\"a\",\"b\"]"));
+        assertTrue(json.contains("\"tenant_id\":\"tenant-1\""));
     }
 
     @Test

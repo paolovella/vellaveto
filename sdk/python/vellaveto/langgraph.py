@@ -22,7 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, TypedDict, cast
 from urllib.parse import urlparse
 
 from vellaveto.client import VellavetoClient, PolicyDenied, ApprovalRequired
-from vellaveto.types import EvaluationContext, Verdict
+from vellaveto.types import EvaluationContext, Verdict, warn_unsent_context_fields
 
 logger = logging.getLogger(__name__)
 
@@ -120,9 +120,7 @@ def create_vellaveto_node(
 
         # Build context from state
         context = EvaluationContext(
-            session_id=state.get("vellaveto_session_id"),
             agent_id=state.get("vellaveto_agent_id"),
-            call_chain=state.get("vellaveto_call_chain", []),
         )
 
         # Extract paths and domains from tool input
@@ -232,12 +230,15 @@ def create_vellaveto_tool_node(
     Args:
         client: VellavetoClient instance
         tools: List of LangChain tools
-        session_id: Session ID for stateful evaluation
+        session_id: Deprecated. Not sent: the server is stateless and refuses it
         agent_id: Agent ID for agent-specific policies
 
     Returns:
         A LangGraph tool node function with Vellaveto guards
     """
+    # Only the caller-supplied argument is reported; state keys this SDK
+    # populates itself must never make a user see a warning.
+    warn_unsent_context_fields(session_id=session_id)
     if not HAS_LANGGRAPH:
         raise ImportError(
             "LangGraph is required. Install with: pip install langgraph"
@@ -266,9 +267,7 @@ def create_vellaveto_tool_node(
             tool_input = tool_call.get("args", {})
 
             context = EvaluationContext(
-                session_id=session_id or state.get("vellaveto_session_id"),
                 agent_id=agent_id or state.get("vellaveto_agent_id"),
-                call_chain=state.get("vellaveto_call_chain", []),
             )
 
             # Extract paths/domains

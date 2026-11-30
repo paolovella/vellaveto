@@ -66,21 +66,26 @@ class TestVellavetoStrandsGuard:
             guard.evaluate_call("t", f"fn_{i}", {})
         assert len(guard._get_chain()) == 20
 
-    def test_context_includes_sdk_marker(self):
+    def test_context_includes_sdk_marker(self, wire_safe):
         client = _mock_client()
+        # session_id is still used for the Bedrock config, so no warning here.
         guard = VellavetoStrandsGuard(
             client, session_id="s", agent_id="a",
         )
         guard.evaluate_call("tool", "fn", {})
         ctx = client.evaluate.call_args.kwargs.get("context")
-        assert ctx.metadata.get("sdk") == "strands_agents"
+        # The integration used to put this in metadata, which the server
+        # refuses. The context must now carry only server-accepted fields.
+        wire_safe(ctx)
 
-    def test_context_includes_agent_name(self):
+    def test_context_includes_agent_name(self, wire_safe):
         client = _mock_client()
         guard = VellavetoStrandsGuard(client)
         guard.evaluate_call("tool", "fn", {}, agent_name="my-agent")
         ctx = client.evaluate.call_args.kwargs.get("context")
-        assert ctx.metadata.get("strands_agent_name") == "my-agent"
+        # The integration used to put this in metadata, which the server
+        # refuses. The context must now carry only server-accepted fields.
+        wire_safe(ctx)
 
     def test_path_extraction(self):
         client = _mock_client()

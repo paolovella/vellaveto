@@ -63,10 +63,10 @@ func vellavetoMiddleware(client *vellaveto.Client, next http.Handler) http.Handl
 			action.TargetDomains = splitAndTrim(domains)
 		}
 
-		// Build evaluation context from request metadata.
+		// Build evaluation context. The server is stateless and keeps only the
+		// agent ID from a client, so there is no session ID to forward.
 		evalCtx := &vellaveto.EvaluationContext{
-			SessionID: r.Header.Get("X-Session-ID"),
-			AgentID:   r.Header.Get("X-Agent-ID"),
+			AgentID: r.Header.Get("X-Agent-ID"),
 		}
 
 		// Use the request context so cancellation propagates.

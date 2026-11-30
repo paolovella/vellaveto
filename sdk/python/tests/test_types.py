@@ -215,23 +215,48 @@ class TestEvaluationContext:
         assert ctx.call_chain == ["tool_a", "tool_b"]
         assert ctx.metadata == {"key": "value"}
 
-    def test_to_dict(self):
-        ctx = EvaluationContext(
-            session_id="sess-1",
-            agent_id="agent-1",
-        )
-        d = ctx.to_dict()
-        assert d["session_id"] == "sess-1"
-        assert d["agent_id"] == "agent-1"
-        assert d["tenant_id"] is None
-        assert d["call_chain"] == []
-        assert d["metadata"] == {}
+    def test_to_dict_sends_only_what_the_server_accepts(self):
+        """session_id is kept on the type but never serialized.
 
-    def test_to_dict_keys(self):
-        ctx = EvaluationContext()
-        d = ctx.to_dict()
-        expected_keys = {"session_id", "agent_id", "tenant_id", "call_chain", "metadata"}
-        assert set(d.keys()) == expected_keys
+        This test used to assert ``d["session_id"] == "sess-1"`` -- i.e. that the
+        SDK put on the wire a field the server's deny_unknown_fields
+        EvaluationContext refuses, which got every such request rejected.
+        """
+        ctx = EvaluationContext(session_id="sess-1", agent_id="agent-1")
+        with pytest.warns(FutureWarning, match="session_id"):
+            d = ctx.to_dict()
+        assert d == {"agent_id": "agent-1"}
+
+    def test_default_context_serializes_to_empty(self):
+        """The default used to serialize session_id: null and metadata: {}.
+
+        Both keys are refused by the server, so every Python request carrying
+        ANY context -- including a bare EvaluationContext() -- was rejected.
+        """
+        import warnings as _w
+
+        with _w.catch_warnings():
+            _w.simplefilter("error")  # a default context must not warn
+            assert EvaluationContext().to_dict() == {}
+
+    def test_to_dict_keys_are_server_accepted_only(self):
+        d = EvaluationContext(agent_id="a", tenant_id="t").to_dict()
+        assert set(d.keys()) == {"agent_id", "tenant_id"}
+
+    @pytest.mark.parametrize(
+        "kwargs, field",
+        [
+            ({"session_id": "s"}, "session_id"),
+            ({"metadata": {"k": "v"}}, "metadata"),
+            ({"call_chain": ["tool_a"]}, "call_chain"),
+        ],
+    )
+    def test_each_deprecated_field_warns_and_is_dropped(self, kwargs, field):
+        ctx = EvaluationContext(agent_id="a", **kwargs)
+        with pytest.warns(FutureWarning, match=field):
+            d = ctx.to_dict()
+        assert field not in d
+        assert d == {"agent_id": "a"}
 
     def test_context_mutable_defaults_isolated(self):
         c1 = EvaluationContext()

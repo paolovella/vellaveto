@@ -522,8 +522,12 @@ func TestTrailingSlashRemoved(t *testing.T) {
 func TestEvaluateWithContext(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The server uses #[serde(flatten)] so fields are at root level, not nested.
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var req EvaluateRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.Unmarshal(rawBody, &req); err != nil {
 			t.Fatal(err)
 		}
 		if req.Tool != "read" {
@@ -532,8 +536,21 @@ func TestEvaluateWithContext(t *testing.T) {
 		if req.Context == nil {
 			t.Fatal("context should not be nil")
 		}
-		if req.Context.SessionID != "sess-1" {
-			t.Errorf("SessionID = %q, want %q", req.Context.SessionID, "sess-1")
+		// This used to assert SessionID == "sess-1" -- decoding the request back
+		// into this SDK's own type, so it checked the client agreed with itself.
+		// The server's EvaluationContext refuses session_id outright (422).
+		//
+		// Checked on the raw bytes, not on req.Context: SessionID is json:"-",
+		// so decoding into the SDK type could never populate it and an
+		// assertion there would pass even if session_id were sent.
+		var wire struct {
+			Context map[string]json.RawMessage `json:"context"`
+		}
+		if err := json.Unmarshal(rawBody, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if _, sent := wire.Context["session_id"]; sent {
+			t.Errorf("session_id reached the wire; the server refuses it: %s", rawBody)
 		}
 		if req.Context.AgentID != "agent-1" {
 			t.Errorf("AgentID = %q, want %q", req.Context.AgentID, "agent-1")

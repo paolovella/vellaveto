@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 from vellaveto.client import ApprovalRequired, PolicyDenied, VellavetoClient
-from vellaveto.types import EvaluationContext, Verdict
+from vellaveto.types import EvaluationContext, Verdict, warn_unsent_context_fields
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,7 @@ class VellavetoAgentGuard:
         agent_id: Optional agent identifier.
         tenant_id: Optional tenant identifier.
         raise_on_deny: If True (default), raises PolicyDenied on deny.
-        metadata: Additional metadata for evaluation context.
+        metadata: Deprecated. Not sent: the server refuses it.
     """
 
     def __init__(
@@ -74,6 +74,7 @@ class VellavetoAgentGuard:
     ) -> None:
         self._client = client
         self._session_id = session_id
+        warn_unsent_context_fields(session_id=session_id, metadata=metadata)
         self._agent_id = agent_id
         self._tenant_id = tenant_id
         self._raise_on_deny = raise_on_deny
@@ -94,15 +95,9 @@ class VellavetoAgentGuard:
     def _build_context(
         self, agent_name: Optional[str] = None
     ) -> EvaluationContext:
-        meta = dict(self._metadata)
-        if agent_name:
-            meta["openai_agent"] = agent_name[:MAX_FIELD_LENGTH]
         return EvaluationContext(
-            session_id=self._session_id,
             agent_id=self._agent_id,
             tenant_id=self._tenant_id,
-            call_chain=self._get_chain(),
-            metadata=meta,
         )
 
     def _extract_targets(

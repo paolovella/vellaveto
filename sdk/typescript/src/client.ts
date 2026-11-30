@@ -846,7 +846,7 @@ export class VellavetoClient {
       resolved_ips: action.resolved_ips ?? [],
     };
     if (context) {
-      body.context = context;
+      body.context = toWireContext(context);
     }
     let resp: unknown;
     try {
@@ -966,7 +966,7 @@ export class VellavetoClient {
     }
     return this.request<SimulateResponse>("POST", "/api/simulator/evaluate", {
       action,
-      context: options?.context,
+      context: options?.context ? toWireContext(options.context) : undefined,
       policy_config: options?.policy_config,
     });
   }
@@ -1578,6 +1578,36 @@ function validateApprovalId(id: string): void {
 }
 
 /** Parse a verdict string into the Verdict enum. */
+let warnedUnsentContextFields = false;
+
+/**
+ * The context the server actually accepts: `agent_id` and `tenant_id`, and only
+ * when set.
+ *
+ * `session_id`, `call_chain` and `metadata` used to be passed straight through.
+ * The server's EvaluationContext is deny_unknown_fields, so any request that
+ * set one was rejected with 422. They stay on the type for compatibility, are
+ * not sent, and setting one warns once per process.
+ */
+function toWireContext(context: EvaluationContext): Record<string, string> {
+  const unsent: string[] = [];
+  if (context.session_id) unsent.push("session_id");
+  if (context.call_chain && context.call_chain.length > 0) unsent.push("call_chain");
+  if (context.metadata && Object.keys(context.metadata).length > 0) unsent.push("metadata");
+  if (unsent.length > 0 && !warnedUnsentContextFields) {
+    warnedUnsentContextFields = true;
+    console.warn(
+      `[vellaveto] WARNING: EvaluationContext field(s) ${unsent.join(", ")} are not sent: ` +
+        "the Vellaveto server is stateless and refuses them. They are deprecated " +
+        "and will be removed in a future major version."
+    );
+  }
+  const wire: Record<string, string> = {};
+  if (context.agent_id !== undefined) wire.agent_id = context.agent_id;
+  if (context.tenant_id !== undefined) wire.tenant_id = context.tenant_id;
+  return wire;
+}
+
 function parseVerdict(v: unknown): Verdict {
   if (typeof v === "string") {
     const lower = v.toLowerCase();

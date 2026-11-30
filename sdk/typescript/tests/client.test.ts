@@ -719,10 +719,9 @@ describe("VellavetoClient", () => {
     );
     const call = mockFetch.mock.calls[0];
     const body = JSON.parse(call[1].body);
-    expect(body.context).toEqual({
-      session_id: "sess-1",
-      agent_id: "agent-1",
-    });
+    // This used to expect session_id on the wire. The server's
+    // EvaluationContext refuses it outright (422); only agent_id is sent.
+    expect(body.context).toEqual({ agent_id: "agent-1" });
   });
 
   test("simulate sends action nested under action key", async () => {
@@ -1594,5 +1593,81 @@ describe("server wire verdict shapes", () => {
     const client = new VellavetoClient({ baseUrl: "http://localhost:8080" });
     const r = await client.evaluate({ tool: "filesystem" });
     expect(r.verdict).toBe(Verdict.Deny);
+  });
+});
+
+/**
+ * The server's EvaluationContext is deny_unknown_fields and keeps only agent_id
+ * from a client. session_id, call_chain and metadata used to be passed straight
+ * through, so any request that set one was rejected with 422. The matching
+ * server-side cases are vellaveto-server's tower tests
+ * (evaluate_rejects_every_legacy_sdk_context_shape).
+ */
+describe("context wire shape", () => {
+  const ACCEPTED = new Set(["agent_id", "tenant_id"]);
+  const FULL = {
+    session_id: "s1",
+    agent_id: "a1",
+    tenant_id: "t1",
+    call_chain: ["read_file"],
+    metadata: { k: "v" },
+  };
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+  });
+
+  it("evaluate sends only server-accepted context fields", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ verdict: "Allow" }));
+    const client = new VellavetoClient({ baseUrl: "http://localhost:8080" });
+    await client.evaluate({ tool: "fs" }, FULL);
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(Object.keys(body.context).every((k) => ACCEPTED.has(k))).toBe(true);
+    expect(body.context).toEqual({ agent_id: "a1", tenant_id: "t1" });
+  });
+
+  it("simulate sends only server-accepted context fields", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ verdict: "Allow" }));
+    const client = new VellavetoClient({ baseUrl: "http://localhost:8080" });
+    await client.simulate({ tool: "fs" }, { context: FULL });
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.context).toEqual({ agent_id: "a1", tenant_id: "t1" });
+  });
+
+  it("a context with no accepted fields serializes to an empty object", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ verdict: "Allow" }));
+    const client = new VellavetoClient({ baseUrl: "http://localhost:8080" });
+    await client.evaluate({ tool: "fs" }, { session_id: "s1" });
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.context).toEqual({});
+  });
+
+  // The warning is once per process, so each case loads a fresh module.
+  function freshClient(): { client: VellavetoClient; warn: jest.SpyInstance } {
+    let Fresh: typeof VellavetoClient | undefined;
+    jest.isolateModules(() => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      Fresh = require("../src").VellavetoClient;
+    });
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    return { client: new Fresh!({ baseUrl: "http://localhost:8080" }), warn };
+  }
+
+  it("warns when a deprecated field is set, naming it", async () => {
+    const { client, warn } = freshClient();
+    mockFetch.mockResolvedValueOnce(jsonResponse({ verdict: "Allow" }));
+    await client.evaluate({ tool: "fs" }, { session_id: "s1", agent_id: "a1" });
+    const msgs = warn.mock.calls.map((c) => String(c[0]));
+    expect(msgs.some((m) => m.includes("session_id") && m.includes("not sent"))).toBe(true);
+    warn.mockRestore();
+  });
+
+  it("does not warn when only accepted fields are set", async () => {
+    const { client, warn } = freshClient();
+    mockFetch.mockResolvedValueOnce(jsonResponse({ verdict: "Allow" }));
+    await client.evaluate({ tool: "fs" }, { agent_id: "a1", tenant_id: "t1" });
+    const msgs = warn.mock.calls.map((c) => String(c[0]));
+    expect(msgs.some((m) => m.includes("not sent"))).toBe(false);
+    warn.mockRestore();
   });
 });

@@ -95,6 +95,54 @@ fn test_verdict_allow_is_a_string_and_others_are_objects() {
     }
 }
 
+/// Pins what a client may put in `EvaluationContext`.
+///
+/// The request-side counterpart of `test_verdict_wire_shape_is_externally_tagged`.
+/// All four SDKs shipped `session_id`, `metadata` and a list-of-strings
+/// `call_chain` on their context types and serialized them. None of those can
+/// reach this type: it is `deny_unknown_fields`, and `call_chain` holds
+/// structured `CallChainEntry` values. The Python SDK serialized `session_id:
+/// null` and `metadata: {}` on every call, so any Python request carrying a
+/// context was refused -- and its suite stayed green because it mocks HTTP.
+///
+/// The SDKs now send only `agent_id` and `tenant_id`. If this test starts
+/// failing because a field was added here, the SDKs' decision to stop sending it
+/// is what has to be revisited, in the same change.
+#[test]
+fn test_evaluation_context_rejects_fields_the_sdks_used_to_send() {
+    for (label, json) in [
+        (
+            "python default context",
+            r#"{"session_id":null,"agent_id":null,"tenant_id":null,"call_chain":[],"metadata":{}}"#,
+        ),
+        ("session_id", r#"{"agent_id":"a","session_id":"s1"}"#),
+        ("metadata", r#"{"agent_id":"a","metadata":{}}"#),
+        (
+            "string call_chain",
+            r#"{"agent_id":"a","call_chain":["read_file"]}"#,
+        ),
+    ] {
+        assert!(
+            serde_json::from_str::<EvaluationContext>(json).is_err(),
+            "EvaluationContext must refuse the legacy SDK shape: {label}"
+        );
+    }
+}
+
+/// The shape the SDKs send after the fix must keep deserializing.
+#[test]
+fn test_evaluation_context_accepts_the_sdk_request_shape() {
+    for json in [
+        r#"{}"#,
+        r#"{"agent_id":"a"}"#,
+        r#"{"agent_id":"a","tenant_id":"t"}"#,
+    ] {
+        let ctx: EvaluationContext = serde_json::from_str(json)
+            .unwrap_or_else(|e| panic!("SDK request shape {json} must deserialize: {e}"));
+        assert!(ctx.session_state.is_none());
+    }
+}
+
 #[test]
 fn test_verdict_deny_unknown_fields() {
     let mut json = serde_json::to_value(Verdict::Deny {

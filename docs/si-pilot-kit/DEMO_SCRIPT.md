@@ -126,7 +126,7 @@ print(f"Verdict: {result.verdict}")  # allow
 # LangChain integration
 handler = VellavetoCallbackHandler(
     client=client,
-    session_id="demo-session",
+    agent_id="demo-agent",
     raise_on_deny=True,
 )
 # Use handler as callback in any LangChain chain/agent

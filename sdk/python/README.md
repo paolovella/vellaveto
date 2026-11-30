@@ -103,7 +103,7 @@ from vellaveto.langchain import VellavetoCallbackHandler
 client = VellavetoClient(url="http://localhost:3000")
 handler = VellavetoCallbackHandler(
     client=client,
-    session_id="my-session",
+    agent_id="my-agent",
     raise_on_deny=True,
 )
 
@@ -270,7 +270,7 @@ from vellaveto import VellavetoClient
 from vellaveto.composio import ComposioGuard
 
 client = VellavetoClient(url="http://localhost:3000", api_key="key")
-guard = ComposioGuard(client, session_id="sess-1")
+guard = ComposioGuard(client, agent_id="my-agent")
 
 composio = Composio(api_key="...")
 tools = composio.tools.get(
@@ -404,17 +404,15 @@ client = VellavetoClient(
 
 ### Evaluation Context
 
-Provide context for stateful policy evaluation:
+The server's evaluate and simulate endpoints are **stateless**. A client context
+can identify the agent, and nothing else reaches policy evaluation:
 
 ```python
 from vellaveto.types import EvaluationContext
 
 context = EvaluationContext(
-    session_id="user-session-123",
     agent_id="my-agent",
     tenant_id="tenant-abc",
-    call_chain=["tool1", "tool2"],
-    metadata={"user": "alice"},
 )
 
 result = client.evaluate(
@@ -424,6 +422,17 @@ result = client.evaluate(
     context=context,
 )
 ```
+
+- **`agent_id`** is used. When the request carries a bearer token the server derives
+  the agent identity from the token and keeps this value only as a note.
+- **`tenant_id`** is sent, but the server takes the tenant from its own middleware.
+- **`session_id`, `call_chain` and `metadata` are deprecated and not sent.** They
+  remain on the type so existing code keeps working, and setting them emits a
+  `FutureWarning`. Earlier versions did send them — `session_id: null` and
+  `metadata: {}` even when unset — and the server's `EvaluationContext` refuses
+  unknown fields, so every request that carried a context was rejected. Every
+  framework integration in this package builds one, so none of them received a
+  policy evaluation from a real server until this was fixed.
 
 ## API Reference
 

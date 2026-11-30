@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.StringJoiner;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
 
 /**
@@ -42,6 +43,20 @@ import java.util.logging.Logger;
 public class VellavetoClient implements AutoCloseable {
 
     private static final Logger LOG = Logger.getLogger(VellavetoClient.class.getName());
+
+    /** One deprecation warning per process, the same cadence as the other SDKs. */
+    static final AtomicBoolean WARNED_UNSENT_CONTEXT_FIELDS = new AtomicBoolean(false);
+
+    /** Logs once when a caller set an EvaluationContext field that is not sent. */
+    static void warnUnsentContextFields(EvaluationContext context) {
+        if (context == null) return;
+        List<String> unsent = context.unsentFields();
+        if (!unsent.isEmpty() && WARNED_UNSENT_CONTEXT_FIELDS.compareAndSet(false, true)) {
+            LOG.warning("[vellaveto] EvaluationContext field(s) " + String.join(", ", unsent)
+                    + " are not sent: the Vellaveto server is stateless and refuses them. "
+                    + "They are deprecated and will be removed in a future major version.");
+        }
+    }
 
     /** Maximum response body size (10 MB). */
     static final long MAX_RESPONSE_BODY_SIZE = 10L * 1024 * 1024;
@@ -132,6 +147,7 @@ public class VellavetoClient implements AutoCloseable {
         validateParametersSize(action.getParameters());
         if (context != null) {
             context.validate();
+            warnUnsentContextFields(context);
         }
 
         Map<String, Object> body = new HashMap<>();
@@ -207,7 +223,10 @@ public class VellavetoClient implements AutoCloseable {
     public Map<String, Object> simulate(Action action, EvaluationContext context) throws VellavetoException {
         action.validate();
         validateParametersSize(action.getParameters());
-        if (context != null) context.validate();
+        if (context != null) {
+            context.validate();
+            warnUnsentContextFields(context);
+        }
         Map<String, Object> body = new HashMap<>();
         body.put("action", action);
         if (context != null) body.put("context", context);

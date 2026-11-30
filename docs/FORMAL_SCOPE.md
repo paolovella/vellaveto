@@ -24,9 +24,9 @@ both understating by an order of magnitude or more. Counts live here only.
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13123 |
-| SDK tests | 1001 |
-| Total tests tracked by manifest | 14124 |
+| Rust tests | 13129 |
+| SDK tests | 1018 |
+| Total tests tracked by manifest | 14147 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |

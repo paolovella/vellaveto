@@ -427,9 +427,9 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13123 |
-| SDK tests | 1001 |
-| Total tests tracked by manifest | 14124 |
+| Rust tests | 13129 |
+| SDK tests | 1018 |
+| Total tests tracked by manifest | 14147 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
@@ -513,13 +513,18 @@ are hedged the way they are.
   a golden test in `vellaveto-types` pins the JSON serde actually emits, and each SDK has
   fixtures asserting the same literals. That is a contract check, not verification.
 
-- **Only one payload type is checked across the language boundary.** The `Verdict` shape is
-  pinned on both sides, after the Python SDK was found raising `AttributeError` on every
-  deny because its own fixtures asserted a flat `{"verdict": "deny", "reason": ...}` shape
-  the server has never sent — so its suite stayed green while the deny path was broken. No
-  other request or response type has any cross-language check, the SDK test workflows still
-  trigger only on their own `sdk/<lang>/**` and not on server changes, and an SDK suite
-  passing says only that the SDK agrees with itself.
+- **Only two payload types are checked across the language boundary.** The response
+  `Verdict` and the request `EvaluationContext` are pinned on both sides, by golden tests in
+  `vellaveto-types`, route-level tests in `vellaveto-server`, and matching fixtures in all
+  four SDKs. Both were found broken while their SDK suites were green, because those suites
+  mock HTTP and their fixtures agreed with the client rather than the server: the Python SDK
+  raised `AttributeError` on every deny, and every SDK put fields on the wire that the
+  server's `deny_unknown_fields` context refuses — which in Python meant every request
+  carrying any context was rejected with 422, so none of the nine framework integrations had
+  ever received a policy decision from a real server. No other request or response type has
+  a cross-language check, the SDK test workflows still trigger only on their own
+  `sdk/<lang>/**` and not on server changes, and an SDK suite passing says only that the SDK
+  agrees with itself.
 
 ### Supply chain
 

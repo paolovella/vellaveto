@@ -59,11 +59,11 @@ func main() {
 		TargetPaths: []string{"/data/reports/q4.csv"},
 	}
 
-	// Optionally attach session/agent context for context-aware policies.
+	// Optionally identify the calling agent. The server's evaluate API is
+	// stateless: only AgentID and TenantID are sent.
 	evalCtx := &vellaveto.EvaluationContext{
-		SessionID: "sess-abc-123",
-		AgentID:   "data-analyst-agent",
-		TenantID:  "acme-corp",
+		AgentID:  "data-analyst-agent",
+		TenantID: "acme-corp",
 	}
 
 	// Evaluate the action. The fourth argument enables trace output.

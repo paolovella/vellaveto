@@ -71,23 +71,28 @@ class TestVellavetoToolPermission:
             perm.check(f"tool_{i}", {})
         assert len(perm._get_chain()) == 20
 
-    def test_context_includes_sdk_marker(self):
+    def test_context_includes_sdk_marker(self, wire_safe):
         client = _mock_client()
-        perm = VellavetoToolPermission(
-            client,
-            session_id="s1",
-            agent_id="a1",
-        )
+        with pytest.warns(FutureWarning, match="session_id"):
+            perm = VellavetoToolPermission(
+                client,
+                session_id="s1",
+                agent_id="a1",
+            )
         perm.check("tool", {})
         ctx = client.evaluate.call_args.kwargs.get("context")
-        assert ctx.metadata.get("sdk") == "claude_agent_sdk"
+        # The integration used to put this in metadata, which the server
+        # refuses. The context must now carry only server-accepted fields.
+        wire_safe(ctx)
 
-    def test_context_includes_agent_name(self):
+    def test_context_includes_agent_name(self, wire_safe):
         client = _mock_client()
         perm = VellavetoToolPermission(client)
         perm.check("tool", {}, agent_name="assistant")
         ctx = client.evaluate.call_args.kwargs.get("context")
-        assert ctx.metadata.get("claude_agent_name") == "assistant"
+        # The integration used to put this in metadata, which the server
+        # refuses. The context must now carry only server-accepted fields.
+        wire_safe(ctx)
 
     def test_path_extraction(self):
         client = _mock_client()

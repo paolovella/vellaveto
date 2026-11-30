@@ -739,14 +739,16 @@ Every phase above carries explicit regression and proof work. The platform shoul
 - Add proofs and executable checks for counterfactual escalation gates and semantic output-contract violations
 - Add an MCP attacker model for prompt injection that treats structural channel isolation and mediation guarantees as proof assumptions
 - Keep operator and audit surfaces aligned with new verdict types, quarantine paths, and containment transitions
-- Extend the SDK wire-contract check beyond `Verdict`. The shape serde actually emits for
-  `Verdict` is now pinned by a golden test in `vellaveto-types` and by matching fixtures in
-  all four SDKs, after the Python SDK was found raising `AttributeError` on every deny while
-  its own fixtures asserted a flat shape the server has never sent. No other request or
-  response type has a cross-language check, so the same drift can still happen anywhere
-  else on that boundary; the SDK test workflows also still trigger only on their own
-  `sdk/<lang>/**`, never on a server-side serde change. A generated fixture consumed by all
-  four suites is the shape of the fix.
+- Extend the SDK wire-contract check beyond `Verdict` and `EvaluationContext`. Those two are
+  now pinned on both sides -- golden tests in `vellaveto-types`, route-level tests in
+  `vellaveto-server`, fixtures in all four SDKs -- after both were found broken with green
+  SDK suites: the Python SDK raised `AttributeError` on every deny, and every SDK sent context
+  fields the server refuses, so no Python framework integration had ever received a policy
+  decision from a real server. Every other request and response type is still unchecked, and
+  the SDK test workflows still trigger only on their own `sdk/<lang>/**`, never on a
+  server-side serde change. A generated fixture consumed by all four suites is the shape of
+  the fix; until then, an end-to-end run of each SDK against a real server binary is the only
+  thing that catches this class, and nothing in CI does it.
 
 ---
 

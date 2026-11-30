@@ -5,6 +5,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from .conftest import assert_request_context_wire_safe
+
 from vellaveto.client import VellavetoClient
 from vellaveto.types import Verdict
 
@@ -243,9 +245,9 @@ class TestCreateVellavetoNode:
 
         request = httpx_mock.get_request()
         body = json.loads(request.content)
-        assert body["context"]["session_id"] == "sess-123"
-        assert body["context"]["agent_id"] == "agent-abc"
-        assert body["context"]["call_chain"] == ["prev_tool"]
+        # session_id and call_chain used to be sent from state and got the
+        # request refused. agent_id is the one field the server keeps.
+        assert assert_request_context_wire_safe(body) == {"agent_id": "agent-abc"}
         client.close()
 
 

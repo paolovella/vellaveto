@@ -17,7 +17,7 @@ Example::
     from vellaveto.composio import ComposioGuard
 
     client = VellavetoClient(url="http://localhost:3000", api_key="key")
-    guard = ComposioGuard(client, session_id="sess-1")
+    guard = ComposioGuard(client, agent_id="my-agent")
 
     composio = Composio(api_key="...")
     tools = composio.tools.get(

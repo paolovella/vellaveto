@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 from vellaveto.client import ApprovalRequired, PolicyDenied, VellavetoClient
-from vellaveto.types import EvaluationContext, Verdict
+from vellaveto.types import EvaluationContext, Verdict, warn_unsent_context_fields
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +64,7 @@ class VellavetoStrandsGuard:
         tenant_id: Optional tenant identifier.
         raise_on_deny: If True (default), raise PolicyDenied on denial.
         deny_on_error: If True (default), deny on evaluation errors.
-        metadata: Additional metadata for evaluation context.
+        metadata: Deprecated. Not sent: the server refuses it.
     """
 
     def __init__(
@@ -80,6 +80,9 @@ class VellavetoStrandsGuard:
     ) -> None:
         self._client = client
         self._session_id = session_id
+        # session_id is NOT reported: it still feeds to_bedrock_guardrail_config(),
+        # a different system, so telling the caller it "is not sent" would be false.
+        warn_unsent_context_fields(metadata=metadata)
         self._agent_id = agent_id
         self._tenant_id = tenant_id
         self._raise_on_deny = raise_on_deny
@@ -101,16 +104,9 @@ class VellavetoStrandsGuard:
     def _build_context(
         self, agent_name: Optional[str] = None
     ) -> EvaluationContext:
-        meta = dict(self._metadata)
-        meta["sdk"] = "strands_agents"
-        if agent_name:
-            meta["strands_agent_name"] = agent_name[:MAX_FIELD_LENGTH]
         return EvaluationContext(
-            session_id=self._session_id,
             agent_id=self._agent_id,
             tenant_id=self._tenant_id,
-            call_chain=self._get_chain(),
-            metadata=meta,
         )
 
     def _extract_targets(

@@ -66,13 +66,19 @@ const result = await client.evaluate(
     parameters: { path: '/tmp/out.txt', content: 'data' },
   },
   {
-    sessionId: 'user-session-123',
-    agentId: 'my-agent',
-    tenantId: 'tenant-abc',
-    callChain: ['tool1', 'tool2'],
+    agent_id: 'my-agent',
+    tenant_id: 'tenant-abc',
   },
 );
 ```
+
+The server's evaluate and simulate endpoints are stateless, and a client context
+identifies the agent and nothing else. `session_id`, `call_chain` and `metadata`
+remain on `EvaluationContext` for compatibility but are deprecated and not sent:
+the server's `EvaluationContext` refuses unknown fields, so earlier versions that
+sent them had the whole request rejected. (This example previously used camelCase
+keys — `sessionId`, `agentId` — which are not fields of `EvaluationContext` at
+all; the type is snake_case.)
 
 ## Claude Agent SDK Integration
 
@@ -85,7 +91,6 @@ import { Agent } from '@anthropic-ai/agent';
 
 const client = new VellavetoClient({ baseUrl: 'http://localhost:3000' });
 const permission = new VellavetoToolPermission(client, {
-  sessionId: 'session-001',
   agentId: 'my-agent',
   denyOnError: true, // fail-closed (default)
 });

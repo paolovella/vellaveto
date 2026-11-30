@@ -15,7 +15,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional
 
 from vellaveto.client import VellavetoClient, PolicyDenied, ApprovalRequired
-from vellaveto.types import EvaluationContext
+from vellaveto.types import EvaluationContext, warn_unsent_context_fields
 
 from vellaveto.composio.extractor import normalize_slug_to_tool_function, extract_targets
 from vellaveto.composio.scanner import ResponseScanner, ResponseScanResult
@@ -86,7 +86,7 @@ def create_before_execute_modifier(
 
     Args:
         client: Vellaveto API client.
-        session_id: Session ID for stateful evaluation.
+        session_id: Deprecated. Not sent: the server is stateless and refuses it.
         agent_id: Agent ID for agent-specific policies.
         tenant_id: Tenant ID for multi-tenant deployments.
         call_chain_tracker: Optional shared call-chain tracker.
@@ -105,6 +105,9 @@ def create_before_execute_modifier(
             the tool call is aborted.
         ApprovalRequired: If the action requires human approval.
     """
+    # Only the caller-supplied argument is reported; state keys this SDK
+    # populates itself must never make a user see a warning.
+    warn_unsent_context_fields(session_id=session_id)
     tracker = call_chain_tracker if call_chain_tracker is not None else CallChainTracker()
     tools_lower = {t.lower() for t in tools} if tools else None
 
@@ -123,10 +126,8 @@ def create_before_execute_modifier(
         target_paths, target_domains = extract_targets(tool, arguments)
 
         context = EvaluationContext(
-            session_id=session_id,
             agent_id=agent_id,
             tenant_id=tenant_id,
-            call_chain=tracker.copy(),
         )
 
         # Optional client-side redaction (if client has a redactor)

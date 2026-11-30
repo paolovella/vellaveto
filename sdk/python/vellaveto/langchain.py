@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 from uuid import UUID
 
 from vellaveto.client import VellavetoClient, PolicyDenied, ApprovalRequired
-from vellaveto.types import EvaluationContext, Verdict
+from vellaveto.types import EvaluationContext, Verdict, warn_unsent_context_fields
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +67,7 @@ class VellavetoCallbackHandler(LangChainBaseCallbackHandler):
         client = VellavetoClient(url="http://localhost:3000")
         handler = VellavetoCallbackHandler(
             client=client,
-            session_id="my-session",
+            agent_id="my-agent",
             raise_on_deny=True,
         )
 
@@ -76,7 +76,7 @@ class VellavetoCallbackHandler(LangChainBaseCallbackHandler):
 
     Attributes:
         client: VellavetoClient instance
-        session_id: Session ID for stateful evaluation
+        session_id: Deprecated. Not sent: the server is stateless and refuses it
         agent_id: Agent ID for agent-specific policies
         raise_on_deny: Whether to raise exceptions on policy denial
         log_evaluations: Whether to log all evaluations
@@ -95,7 +95,7 @@ class VellavetoCallbackHandler(LangChainBaseCallbackHandler):
         """
         Args:
             client: VellavetoClient instance.
-            session_id: Session ID for stateful evaluation.
+            session_id: Deprecated. Not sent: the server is stateless and refuses it.
             agent_id: Agent ID for agent-specific policies.
             raise_on_deny: Raise PolicyDenied on denial (fail-closed).
             log_evaluations: Log all evaluation attempts.
@@ -112,6 +112,7 @@ class VellavetoCallbackHandler(LangChainBaseCallbackHandler):
 
         self.client = client
         self.session_id = session_id
+        warn_unsent_context_fields(session_id=session_id)
         self.agent_id = agent_id
         self.raise_on_deny = raise_on_deny
         self.log_evaluations = log_evaluations
@@ -122,13 +123,14 @@ class VellavetoCallbackHandler(LangChainBaseCallbackHandler):
         self._chain_lock = threading.Lock()
 
     def _get_context(self) -> EvaluationContext:
-        """Build evaluation context from handler state."""
-        with self._chain_lock:
-            chain_copy = self._call_chain.copy()
+        """Build evaluation context from handler state.
+
+        The call chain is still tracked locally but is no longer sent: the
+        server's ``EvaluationContext`` holds structured call-chain entries, not
+        strings, and discards any client-supplied chain regardless.
+        """
         return EvaluationContext(
-            session_id=self.session_id,
             agent_id=self.agent_id,
-            call_chain=chain_copy,
         )
 
     def _extract_tool_info(
@@ -506,7 +508,7 @@ class VellavetoToolGuard:
 
     Attributes:
         client: VellavetoClient instance
-        session_id: Session ID for stateful evaluation
+        session_id: Deprecated. Not sent: the server is stateless and refuses it
     """
 
     def __init__(
@@ -517,6 +519,7 @@ class VellavetoToolGuard:
     ) -> None:
         self.client = client
         self.session_id = session_id
+        warn_unsent_context_fields(session_id=session_id)
         self.agent_id = agent_id
 
     def __call__(
@@ -557,7 +560,6 @@ class VellavetoToolGuard:
 
                 # Evaluate with Vellaveto
                 context = EvaluationContext(
-                    session_id=self.session_id,
                     agent_id=self.agent_id,
                 )
 
@@ -599,7 +601,7 @@ def create_guarded_toolkit(
     Args:
         client: VellavetoClient instance
         toolkit: LangChain toolkit instance
-        session_id: Session ID for stateful evaluation
+        session_id: Deprecated. Not sent: the server is stateless and refuses it
         agent_id: Agent ID for agent-specific policies
 
     Returns:
@@ -608,7 +610,10 @@ def create_guarded_toolkit(
     if not HAS_LANGCHAIN:
         raise ImportError("LangChain is required. Install with: pip install langchain")
 
-    guard = VellavetoToolGuard(client, session_id=session_id, agent_id=agent_id)
+    # Warn here, against the caller's line, and do not forward session_id: passing
+    # it into VellavetoToolGuard would warn again and blame this SDK line instead.
+    warn_unsent_context_fields(session_id=session_id)
+    guard = VellavetoToolGuard(client, agent_id=agent_id)
     guarded_tools = []
 
     for tool in toolkit.get_tools():

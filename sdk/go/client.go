@@ -456,6 +456,7 @@ func (c *Client) Evaluate(ctx context.Context, action Action, evalCtx *Evaluatio
 		if err := evalCtx.Validate(); err != nil {
 			return nil, err
 		}
+		warnUnsentContextFields(evalCtx)
 	}
 
 	reqBody := EvaluateRequest{
@@ -613,6 +614,7 @@ func (c *Client) Simulate(ctx context.Context, action Action, evalCtx *Evaluatio
 		if err := evalCtx.Validate(); err != nil {
 			return nil, err
 		}
+		warnUnsentContextFields(evalCtx)
 	}
 	reqBody := SimulateRequest{
 		Action:  action,

@@ -4,6 +4,7 @@ Vellaveto SDK type definitions.
 These types mirror the Rust types in vellaveto-types for interoperability.
 """
 
+import warnings
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional, List, Dict, Any, Tuple
@@ -170,17 +171,56 @@ class EvaluationResult:
         return Verdict.DENY, None
 
 
+def warn_unsent_context_fields(**fields: Any) -> None:
+    """Warn when a caller supplied a context field that is no longer sent.
+
+    ``session_id``, ``call_chain`` and ``metadata`` are refused by the server's
+    ``EvaluationContext`` (``deny_unknown_fields``, and ``call_chain`` holds
+    structured entries rather than strings), so the SDK stopped sending them.
+    Used by ``EvaluationContext.to_dict`` and by every framework integration that
+    accepts these as constructor arguments, so the message is the same wherever a
+    caller meets it.
+
+    Only values a caller actually supplied are reported: an integration's own
+    internal bookkeeping must never make a user see a warning about something
+    they did not do. Falsy values (None, empty list, empty dict) count as unset.
+    """
+    ignored = [name for name, value in fields.items() if value]
+    if ignored:
+        warnings.warn(
+            "EvaluationContext field(s) %s are not sent: the Vellaveto server is "
+            "stateless and refuses them. They are deprecated and will be removed "
+            "in a future major version." % ", ".join(ignored),
+            FutureWarning,
+            # helper -> to_dict()/__init__ -> the caller's own line
+            stacklevel=3,
+        )
+
+
 @dataclass
 class EvaluationContext:
     """
     Context for policy evaluation.
 
     Attributes:
-        session_id: Session identifier for stateful evaluation
-        agent_id: Agent identifier for agent-specific policies
-        tenant_id: Tenant identifier for multi-tenant deployments
-        call_chain: List of previous tool calls in this chain
-        metadata: Additional context metadata
+        agent_id: Agent identifier for agent-specific policies. When the request
+            carries a bearer token the server derives the agent identity from the
+            token and keeps this value only as a note.
+        tenant_id: Tenant identifier. Sent, but the server takes the tenant from
+            its own middleware and does not trust this value.
+        session_id: Deprecated and not sent. See below.
+        call_chain: Deprecated and not sent. See below.
+        metadata: Deprecated and not sent. See below.
+
+    ``session_id``, ``call_chain`` and ``metadata`` are kept so existing code
+    keeps constructing, but they are no longer put on the wire and setting them
+    emits a FutureWarning. The server's evaluate and simulate endpoints are
+    stateless: their ``EvaluationContext`` is ``deny_unknown_fields`` with no
+    ``session_id`` or ``metadata``, its ``call_chain`` holds structured entries
+    rather than strings, and the server discards any client ``call_chain``
+    regardless. This class used to serialize all three -- ``session_id: null``
+    and ``metadata: {}`` even when unset -- so every request that carried a
+    context was refused.
     """
     session_id: Optional[str] = None
     agent_id: Optional[str] = None
@@ -189,14 +229,23 @@ class EvaluationContext:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to dictionary for JSON serialization."""
-        return {
-            "session_id": self.session_id,
-            "agent_id": self.agent_id,
-            "tenant_id": self.tenant_id,
-            "call_chain": self.call_chain,
-            "metadata": self.metadata,
-        }
+        """Convert to the request shape the server accepts.
+
+        Only ``agent_id`` and ``tenant_id`` are emitted, and only when set. A
+        default ``EvaluationContext()`` serializes to ``{}``.
+        """
+        warn_unsent_context_fields(
+            session_id=self.session_id,
+            call_chain=self.call_chain,
+            metadata=self.metadata,
+        )
+
+        out: Dict[str, Any] = {}
+        if self.agent_id is not None:
+            out["agent_id"] = self.agent_id
+        if self.tenant_id is not None:
+            out["tenant_id"] = self.tenant_id
+        return out
 
 
 @dataclass

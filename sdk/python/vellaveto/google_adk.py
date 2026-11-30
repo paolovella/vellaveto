@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 from vellaveto.client import ApprovalRequired, PolicyDenied, VellavetoClient
-from vellaveto.types import EvaluationContext, Verdict
+from vellaveto.types import EvaluationContext, Verdict, warn_unsent_context_fields
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ class VellavetoADKGuard:
         agent_id: Optional agent identifier.
         tenant_id: Optional tenant identifier.
         raise_on_deny: If True (default), raises PolicyDenied on deny verdict.
-        metadata: Additional metadata to include in evaluation context.
+        metadata: Deprecated. Not sent: the server refuses it.
     """
 
     def __init__(
@@ -76,6 +76,7 @@ class VellavetoADKGuard:
     ) -> None:
         self._client = client
         self._session_id = session_id
+        warn_unsent_context_fields(session_id=session_id, metadata=metadata)
         self._agent_id = agent_id
         self._tenant_id = tenant_id
         self._raise_on_deny = raise_on_deny
@@ -95,11 +96,8 @@ class VellavetoADKGuard:
 
     def _build_context(self) -> EvaluationContext:
         return EvaluationContext(
-            session_id=self._session_id,
             agent_id=self._agent_id,
             tenant_id=self._tenant_id,
-            call_chain=self._get_chain(),
-            metadata=dict(self._metadata),
         )
 
     def _extract_targets(
