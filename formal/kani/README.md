@@ -37,7 +37,7 @@ using CBMC on actual Rust implementation code.
 | K15 | `proof_compute_verdict_allow_requires_match` | Allow requires matching Allow policy | V3 |
 | K16 | `proof_compute_verdict_rule_override_deny` | rule_override_deny → Deny | V4 |
 | K17 | `proof_compute_verdict_conditional_passthrough` | Unfired condition + continue → Continue | V8 |
-| K18 | `proof_sort_produces_sorted_output` | Sort satisfies is_sorted precondition | V6, V7 |
+| K18 | `proof_sort_produces_sorted_output` | Sort output is sorted and a permutation of the input | V6, V7 (CERT hypothesis) |
 
 ### K19-K22: ABAC and DLP Extensions
 
@@ -249,12 +249,15 @@ and the production Rust code:
 Verus (ALL inputs, core logic)     Kani (bounded, actual Rust)
         V1-V8  ←──────────────────── K14-K18 (verdict bridge)
         D1-D6  ←──────────────────── K10-K13, K21-K23 (DLP bridge)
-                                     K18 proves sort → is_sorted
-                                       (Verus V6/V7 precondition)
+                                     K18 proves sort → sorted ∧ permutation
+                                       (hypothesis of Verus CERT-V6/V7)
 ```
 
-- **K18 + Verus:** Kani proves sorting correct (bounded) → Verus proves verdict
-  correct given sorted input (unbounded)
+- **K18 + Verus:** Kani checks the sort contract — sorted and a permutation of
+  the input (bounded). Verus `theorem_cert_v6_priority_ordering` and
+  `theorem_cert_v7_deny_dominance` prove V6/V7 over the unsorted input for any
+  output meeting that contract (unbounded). Before the permutation check, K18
+  would have accepted a "sort" that dropped or duplicated policies.
 - **K14-K17 + Verus:** Kani verifies compute_verdict on bounded inputs; Verus
   proves it for ALL inputs
 

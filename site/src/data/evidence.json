@@ -3,11 +3,11 @@
   "rustTests": 13121,
   "sdkTests": 977,
   "totalTests": 14098,
-  "verusItems": 1046,
+  "verusItems": 1066,
   "kaniHarnesses": 124,
   "tlaSpecs": 13,
   "leanTheorems": 32,
   "coqTheorems": 45,
   "alloyAssertions": 10,
-  "formalEvidenceItems": 1270
+  "formalEvidenceItems": 1290
 }

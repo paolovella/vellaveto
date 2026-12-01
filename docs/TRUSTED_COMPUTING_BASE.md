@@ -257,8 +257,8 @@ ghost annotations. The proof applies to the binary.
 | V3 | Allow requires match | `Allow` → ∃ matching Allow with no override |
 | V4 | Rule override forces Deny | Path/network/IP override → Deny |
 | V5 | Totality | Function always terminates |
-| V6 | Priority ordering | Higher-priority wins (requires `is_sorted`). Compositional*: Kani K18 proves sort, Verus proves first-match-wins given sorted input. NOT individually postconditioned in Verus. |
-| V7 | Deny-dominance at equal priority | Deny beats Allow (requires `is_sorted`). Compositional*: same as V6. |
+| V6 | Priority ordering | For any sorted permutation of the policy set, the verdict is the outcome of a decisive policy of maximal priority. Verus `theorem_cert_v6_priority_ordering`, conditional on the sort contract that Kani K18 checks. |
+| V7 | Deny-dominance at equal priority | Same hypothesis: a matched Deny policy at the top decisive priority forces Deny. Verus `theorem_cert_v7_deny_dominance`. |
 | V8 | Conditional pass-through | Unfired condition → evaluation continues |
 
 Source: `formal/verus/verified_core.rs` → `vellaveto-engine/src/verified_core.rs`
@@ -337,7 +337,7 @@ Source: `formal/verus/verified_core.rs` (lemma_path_block_is_deny, lemma_network
 | K15 | proof_compute_verdict_allow_requires_match | Allow requires matching Allow policy | V3 |
 | K16 | proof_compute_verdict_rule_override_deny | rule_override_deny → Deny | V4 |
 | K17 | proof_compute_verdict_conditional_passthrough | Unfired condition + continue → Continue | V8 |
-| K18 | proof_sort_produces_sorted_output | Sort satisfies is_sorted precondition | V6, V7 |
+| K18 | proof_sort_produces_sorted_output | Sort output is sorted and a permutation of the input (CERT-V6/V7 hypothesis) | V6, V7 |
 
 #### K19-K25: ABAC, DLP Extensions, and Edge Cases
 
@@ -502,7 +502,7 @@ Every place where a formal model simplifies production code.
 | **Pattern matching** | `matchesAction : Policy → Action → Bool` | Glob, regex, exact, prefix, suffix, infix wildcards with NFKC + homoglyph + leetspeak normalization | Model cannot detect matching bugs. Mitigated by 24 fuzz targets. |
 | **Context conditions** | Single boolean predicate | 17 condition types (time window, call limit, agent match, circuit breaker, etc.) | Model proves condition-gated policies work. Individual condition correctness tested. |
 | **ABAC attributes** | Abstract predicates | Entity store with group expansion, Cedar-style evaluation | Attribute resolution correctness tested, not proven. |
-| **Policy sorting** | `SortedByPriority` operator | `sort_by` with three-level comparator (priority desc, deny-first, ID tiebreak) | Kani K18 proves sort produces `is_sorted` output (bounded). Verus V6/V7 prove verdict correct given sorted input (ALL inputs). |
+| **Policy sorting** | `SortedByPriority` operator | `sort_by` with three-level comparator (priority desc, deny-first, ID tiebreak) | Kani K18 checks the sort contract — sorted and a permutation (bounded). Verus CERT-V6/V7 prove V6/V7 over the unsorted input for ANY permutation meeting it (ALL inputs); CERT-PROD shows the three-key order meets it, so the id tiebreak cannot affect V6/V7. |
 | **String operations** | Not modeled | NFKC normalization, homoglyph mapping, case folding, percent-decode | All tested and fuzzed. Not formally verified. |
 | **HashMap/collections** | Not modeled | `HashMap<String, T>` for tool index, policy lookup, DLP buffers | Correctness relies on Rust standard library. |
 | **Concurrency** | Not modeled | `RwLock`, `Mutex`, atomics with `SeqCst` ordering | Engine core is synchronous. Concurrency in audit, DLP, cluster. |

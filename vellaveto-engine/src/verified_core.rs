@@ -201,8 +201,10 @@ pub fn compute_single_verdict(rm: &ResolvedMatch) -> VerdictOutcome {
 /// - **V3 (S5):** Allow → ∃ matching Allow policy with no override
 /// - **V4 (S3/S4):** Rule override on first match → Deny
 /// - **V5 (L1):** Always terminates (bounded by `resolved.len()`)
-/// - **V6 (S2):** First matching policy in sorted order determines verdict
-/// - **V7 (S3):** At equal priority, deny-sorted-first means Deny wins
+/// - **V6 (S2):** On sorted input, the verdict comes from a decisive policy of
+///   maximal priority (Verus `theorem_cert_v6_priority_ordering`)
+/// - **V7 (S3):** A matched Deny policy at the top decisive priority forces
+///   Deny (Verus `theorem_cert_v7_deny_dominance`)
 /// - **V8:** Conditional with unfired condition → skipped to next policy
 #[must_use = "security verdicts must not be discarded"]
 pub fn compute_verdict(resolved: &[ResolvedMatch]) -> VerdictKind {

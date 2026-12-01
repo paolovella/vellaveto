@@ -32,7 +32,7 @@ The local shell wrapper keeps a direct per-file `verus` fallback unless
 
 ## What Is Verified
 
-### Core Verdict Logic (`verified_core.rs`) — 14 proofs, V1-V8, V11-V12
+### Core Verdict Logic (`verified_core.rs`) — V1-V8, V11-V12, CERT-V6/V7
 
 Properties proven for ALL possible inputs (not bounded):
 
@@ -43,15 +43,40 @@ Properties proven for ALL possible inputs (not bounded):
 | V3 | Allow requires match | Allow -> matching non-deny, non-override policy exists |
 | V4 | Rule override -> Deny | Path/network/IP override forces Deny |
 | V5 | Totality | Function always terminates |
+| V6 | Priority ordering | Sorted input -> verdict is the outcome of a decisive policy of maximal priority; a strictly-highest decisive policy decides |
+| V7 | Deny-dominance | Sorted input + matched Deny policy at the top decisive priority -> Deny |
 | V8 | Conditional pass-through | Unfired condition + continue -> skip to next |
 
 | V11 | Path block -> Deny | Path block sets rule_override_deny -> final verdict is Deny |
 | V12 | Network block -> Deny | Network/IP block sets rule_override_deny -> final verdict is Deny |
 
-Verification result: **14 verified, 0 errors** (Verus 0.2026.03.01, Z3 4.12.5).
+Verification result: **27 verified, 0 errors** (Verus 0.2026.03.01, Z3 4.12.5).
 
-Priority-dependent properties (V6, V7) require a sortedness precondition that
-will be proven by a Kani harness (K19) in Phase 3.
+#### Certified composition (CERT-V6, CERT-V7, CERT-PROD)
+
+V6 and V7 used to be "compositional": Kani K18 checked the sort and this
+kernel checked first-match-wins, but no statement mentioned sortedness, so the
+halves never met. They now meet at an explicit interface,
+`spec_sort_contract(xs, ys)` = *ys is a permutation of xs and ys is sorted*:
+
+| Theorem | Statement (for any `xs`, any `ys` with `spec_sort_contract(xs, ys)`) |
+|---------|------|
+| `theorem_cert_v6_priority_ordering` | No decisive policy in `xs` -> Deny; otherwise the verdict on `ys` is the outcome of a decisive `w ∈ xs` whose priority is >= every decisive policy in `xs` |
+| `theorem_cert_v6_strict_top_priority_decides` | A decisive `w ∈ xs` strictly above every other decisive policy decides the verdict |
+| `theorem_cert_v7_deny_dominance` | A matched Deny-typed `d ∈ xs` with priority >= every decisive policy in `xs` -> Deny |
+| `theorem_cert_production_order_meets_contract` | A permutation that is adjacent-sorted under production's three-key comparator (priority desc, deny first, id asc — any id ranking) satisfies the contract |
+
+The theorems are conditional on the contract, so they add nothing to the
+trusted base. The contract is discharged for the Kani extraction by K18
+(sorted **and** permutation, bounded), and for production by
+R-MCP-INIT-SORT (the three-key comparator is a total order) plus the shared
+`std` `sort_by` assumption. Because the theorems hold for *every* sorted
+permutation, the id tie-breaker that production has and the Kani extraction
+omits cannot affect V6/V7.
+
+Mutation-checked: dropping deny-first from the order, reversing priority,
+dropping the permutation half of the contract, or making a Deny policy
+non-decisive each makes verification fail.
 
 #### Proof Lemmas
 
@@ -63,6 +88,12 @@ will be proven by a Kani harness (K19) in Phase 3.
 | `lemma_path_block_is_deny` | Path block -> rule_override_deny -> Deny (V11) |
 | `lemma_network_block_is_deny` | Network/IP block -> rule_override_deny -> Deny (V12) |
 | `lemma_any_rule_override_is_deny` | Any rule type setting rule_override_deny -> Deny |
+| `lemma_verdict_is_first_decisive` | The verdict is the outcome of the first decisive policy, or Deny if none |
+| `lemma_v6_verdict_from_top_priority` | V6 on sorted input: the deciding policy has maximal decisive priority |
+| `lemma_v6_strict_top_priority_decides` | V6 on sorted input: a strictly-highest decisive policy decides |
+| `lemma_v7_deny_dominates_at_top_priority` | V7 on sorted input |
+| `lemma_adjacent_sorted_implies_sorted` | Adjacent-pair sortedness (what `is_sorted` checks) implies pairwise |
+| `lemma_id_tiebreak_refines_sorted` | Pairwise sorted under the three-key order implies sorted under the two-key order |
 
 ### Constraint Evaluation Kernel (`verified_constraint_eval.rs`) — 14 verified items, ENG-CON-1–ENG-CON-4
 

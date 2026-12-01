@@ -27,13 +27,13 @@ both understating by an order of magnitude or more. Counts live here only.
 | Rust tests | 13121 |
 | SDK tests | 977 |
 | Total tests tracked by manifest | 14098 |
-| Verus verified items | 1046 |
+| Verus verified items | 1066 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
 | Lean theorems | 32 |
 | Coq theorems | 45 |
 | Alloy assertions | 10 |
-| Formal evidence items tracked by manifest | 1270 |
+| Formal evidence items tracked by manifest | 1290 |
 
 Test counts are source-attribute inventories, not counts of tests that
 passed in a given run. Every counted Rust test is executed by CI: those
@@ -154,11 +154,16 @@ Verus proves these properties for **ALL** possible inputs via Z3 SMT:
 | V3 | Allow requires matching policy | Verified | 4 tests |
 | V4 | Rule override -> Deny | Verified | 3 tests |
 | V5 | Totality (termination) | Verified | Implicit |
-| V6 | Priority ordering | Test only | 2 tests |
-| V7 | Deny-dominance at equal priority | Test only | Direct test |
+| V6 | Priority ordering | Verified (CERT-V6, over unsorted input given the sort contract) | 2 tests |
+| V7 | Deny-dominance at equal priority | Verified (CERT-V7, over unsorted input given the sort contract) | Direct test |
 | V8 | Conditional pass-through | Verified | 4 tests |
 
-Verification tool: Verus 0.2026.03.01 + Z3 4.12.5. Result: **9 verified, 0 errors.**
+Verification tool: Verus 0.2026.03.01 + Z3 4.12.5. Result: **27 verified, 0 errors.**
+
+V6/V7 are conditional on the sort contract (output is a permutation of the
+input and is sorted). Kani K18 checks that contract for the extracted sort
+(bounded); production's sort relies on `std` `sort_by` plus the
+R-MCP-INIT-SORT total-order proof. See `formal/verus/README.md`.
 
 ### Verus DLP Buffer Arithmetic (`verified_dlp_core.rs`, 14 proofs, D1-D6)
 

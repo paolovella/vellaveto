@@ -648,8 +648,11 @@ fn proof_compute_verdict_conditional_passthrough() {
 // K18: sort produces sorted output (Verus bridge)
 // =========================================================================
 //
-// Verifies: sort_resolved_matches produces output satisfying the is_sorted
-// invariant that Verus requires as a precondition for V6/V7.
+// Verifies: sort_resolved_matches satisfies the sort contract that the Verus
+// composition theorems (CERT-V6/CERT-V7 in formal/verus/verified_core.rs)
+// consume: the output is sorted AND is a permutation of the input. Sortedness
+// alone is not enough — a "sort" that overwrote every element with one
+// deny policy would be sorted and would still break V6/V7 for the input.
 
 #[kani::proof]
 fn proof_sort_produces_sorted_output() {
@@ -714,12 +717,31 @@ fn proof_sort_produces_sorted_output() {
         },
     ];
 
+    // Make `matched` symbolic too, so elements that compare equal under the
+    // sort key can still be told apart by the permutation check below.
+    policies[0].matched = kani::any();
+    policies[1].matched = kani::any();
+    policies[2].matched = kani::any();
+
+    let original = policies.clone();
     sort_resolved_matches(&mut policies);
 
     assert!(
         is_sorted(&policies),
         "K18 violated: sort_resolved_matches does not produce sorted output"
     );
+
+    // Permutation: every input element occurs as often in the output as in
+    // the input. With equal lengths this rules out dropped, duplicated or
+    // invented elements.
+    for probe in original.iter() {
+        let before = original.iter().filter(|rm| *rm == probe).count();
+        let after = policies.iter().filter(|rm| *rm == probe).count();
+        assert!(
+            before == after,
+            "K18 violated: sort_resolved_matches is not a permutation of its input"
+        );
+    }
 }
 
 // =========================================================================

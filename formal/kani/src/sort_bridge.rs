@@ -48,6 +48,15 @@ fn make_policy(priority: u32, is_deny: bool) -> ResolvedMatch {
     }
 }
 
+/// Multiset equality: the second half of the sort contract that the Verus
+/// composition theorems (CERT-V6/CERT-V7) consume.
+#[cfg(test)]
+fn is_permutation(a: &[ResolvedMatch], b: &[ResolvedMatch]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|x| a.iter().filter(|y| *y == x).count() == b.iter().filter(|y| *y == x).count())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,10 +81,15 @@ mod tests {
                                     make_policy(p1, d1),
                                     make_policy(p2, d2),
                                 ];
+                                let original = matches.clone();
                                 sort_resolved_matches(&mut matches);
                                 assert!(
                                     is_sorted(&matches),
                                     "sort output not sorted for ({p0},{d0}), ({p1},{d1}), ({p2},{d2})"
+                                );
+                                assert!(
+                                    is_permutation(&original, &matches),
+                                    "sort output not a permutation for ({p0},{d0}), ({p1},{d1}), ({p2},{d2})"
                                 );
                             }
                         }
