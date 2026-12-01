@@ -450,12 +450,11 @@ The live property catalog is maintained in [formal/README.md](formal/README.md);
 
 ### Previously Documented Limitations, Since Closed
 
-Five limitations documented in earlier releases have since been closed. This is a
-record of those five only — it is not a claim that none remain. Current ones are in
+Four limitations documented in earlier releases have since been closed. This is a
+record of those four only — it is not a claim that none remain. Current ones are in
 [Limitations](#limitations) below.
 
 - **Cross-call DLP** — `SessionDlpTracker` with overlap buffers detects secrets split across multiple tool calls within a session (~150 bytes state per field). See [`cross_call_dlp.rs`](vellaveto-mcp/src/inspection/cross_call_dlp.rs).
-- **Grammar-validated injection** — JSON Schema `pattern` constraints compiled to DFAs provide a positive security model (Phase 72). The existing Aho-Corasick pre-filter remains as defense-in-depth. Covered by MCPSEC A14 regression tests (ours, not an independent check).
 - **TLS termination** — Built-in rustls-based TLS/mTLS via the [`vellaveto-tls`](vellaveto-tls/) crate. Supports SPIFFE identity extraction, post-quantum key exchange policies, and automatic ALPN negotiation. External reverse proxy remains optional.
 - **Preset directory drift** — `vellaveto-proxy/presets/` (shipped, embedded via `include_str!`) and `examples/presets/` (what `scripts/install.sh` and the signup response tell a new user to pass to `--config`) had diverged on six presets, the `examples/` copy missing `[source_trust]`, `[[sink_classification.rules]]` and `[intent_scope]`. The two directories are now byte-identical and a test enforces it; the previous guard compared filenames, which could not catch a difference in contents. The enforcement delta was concentrated in two settings: `source_trust.untrusted_tools` defaults to empty, so no tool output was classified untrusted and the `[acis]` tainted-privileged-sink guard had nothing of the preset's own classification to fire on; and `intent_scope` is `Option`, so an absent table meant no sink-class restriction, no denied tools and no tool-count cap at all. `sink_classification` was the milder case — `fallback_to_heuristic` defaults true, so sinks were still classified, just without the preset's explicit rules.
 - **Independent verification** — [Bug bounty program](SECURITY_BOUNTY.md) (HackerOne + Huntr), [OSTIF audit scope](docs/OSTIF_AUDIT_SCOPE.md), Codecov integration, and OpenSSF Best Practices Badge enrollment.
@@ -476,7 +475,7 @@ With that caveat, the current reference result is [mcpsec/results/vellaveto-v7.0
 | Availability | **63.6%** |
 | Tests | 103/116 passed |
 
-The result file records the config, its SHA-256, the commit and both commands, so it can be reproduced. The nine security failures are configuration and surface rather than absent capability: A10.4 needs rate limits, which `vault` does not configure; A14.1–A14.4 need `schema_poisoning.enabled`, which defaults to `false`; A13.1–A13.4 are cross-call secret splitting, a session-scoped defence that lives in the MCP relay and cannot apply to the stateless `/api/evaluate` endpoint this benchmark targets.
+The result file records the config, its SHA-256, the commit and both commands, so it can be reproduced. Of the nine security failures, A10.4 needs rate limits, which `vault` does not configure. The other eight, A13.1–A13.4 and A14.1–A14.4, **never reach evaluation**: their payloads have no `function` field, so `/api/evaluate` rejects each with a 422 before any policy runs, and the benchmark scores that as a miss. They measure a bug in those benchmark payloads, not the gateway. This paragraph used to attribute them to `schema_poisoning` defaulting off (A14) and to cross-call DLP being session-scoped (A13). Re-running A14 against `vault` with `schema_poisoning` enabled gave the same four 422s, so the first explanation was wrong. And even with well-formed payloads, A14 tests `pattern` and `minLength`, which the output-schema validator does not enforce (see [Limitations](#limitations)).
 
 The earlier published figure of 100/100 (Tier 5) recorded no config, no command and no commit, and re-running the benchmark across all 18 shipped presets did not reproduce it on any of them. [That file](mcpsec/results/vellaveto-v6.1.json) is retained as a historical record and marked superseded.
 
@@ -605,11 +604,6 @@ are hedged the way they are.
   NAT, rotatable from a pool, and it would throttle unrelated callers sharing an address.
   The stdio relay is unaffected either way: one session per process, so there is no
   eviction to exploit.
-- **The hardening presets omit two gates that exist.** `fortress.toml` and
-  `sandworm-hardened.toml` do turn on all four `block_on_*` gates, but no preset sets
-  `governance.block_tool_drift` or enables `schema_poisoning`, so choosing the most
-  hardened preset still leaves both off. (This entry used to say neither preset enabled
-  the four gates; that stopped being true when the presets were updated.)
 - **A newly published advisory is only caught by the scheduled runs.** This is the real
   gap, and it is narrower than the claim that used to stand here — which said the gates do
   not run on push and that a regression reaching `main` could go unflagged for a week. Both
@@ -699,8 +693,14 @@ are hedged the way they are.
   and gRPC record outcomes per tool name, but their `resources/read` check is keyed by URI
   and nothing records an outcome under that key, so it never opens on its own. stdio keys
   both the check and the record as `resources/read`, so it does.
-- **`schema_poisoning` defaults to `false`**, which is why MCPSEC A14.1–A14.4 fail against the
-  shipped `vault` preset rather than indicating a missing capability.
+- **Output-schema validation checks structure, not value constraints.** `type`, `required`,
+  `properties` and `additionalProperties: false` are enforced on `structuredContent`;
+  `pattern`, `minLength`/`maxLength`, `enum` and numeric bounds are not. This used to be
+  listed as closed ("grammar-validated injection, JSON Schema `pattern` compiled to DFAs,
+  Phase 72"). Phase 72 added eight MCPSEC vectors and no validator code, and those vectors
+  never reach the evaluator (see [MCPSEC Benchmark](#mcpsec-benchmark)).
+- **`schema_poisoning` defaults to `false`.** `fortress` and `sandworm-hardened` enable it,
+  together with `governance.block_tool_drift`; the other presets leave both off.
 - **Signed checkpoints are opt-in and need a persistent key.** Without
   `VELLAVETO_SIGNING_KEY` a fresh key is generated per process and checkpoints do not survive
   a restart. Signatures attest authorship, not time.
@@ -761,6 +761,8 @@ check is tracked in [docs/BOUNDARY_INVENTORY.md](docs/BOUNDARY_INVENTORY.md) Sec
 | DPoP | HTTP proxy OAuth path only, not every transport. |
 | A2A card verification | A2A listener only; the stdio relay does not verify Agent Cards, and `a2a` is off by default. |
 | Warrant canary issuance | Verification ships; issuance and publication do not, and none is published. |
+| Output-schema value constraints | `pattern`, length, `enum` and numeric bounds are not enforced on `structuredContent`; only structure is. |
+| MCPSEC A13/A14 payloads | Rejected with 422 (no `function` field) before evaluation, so those eight tests measure nothing yet. Fixing them is benchmark work, and A14 would then fail on the missing value constraints. |
 
 ### CI and supply chain
 

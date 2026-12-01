@@ -126,6 +126,20 @@ block_on_token_leakage = true
 block_on_memory_poisoning = true
 block_on_denial_of_wallet = true
 
+# --- Tool schema changes (rug pull across sessions) ---
+# Rug-pull detection catches a tool whose schema changes within a session. A
+# schema swapped *between* sessions is each new session's baseline, so only the
+# cross-session tracker below sees it. A major change (similarity below
+# 1 - mutation_threshold) flags the tool and later calls to it are denied;
+# block_tool_drift extends that to any change. A legitimate server upgrade that
+# changes a schema trips this too: the audit entry (schema_poisoning_detected or
+# tool_drift_blocked) names the tool, and set block_tool_drift = false to keep
+# blocking only on major changes.
+block_tool_drift = true
+
+[schema_poisoning]
+enabled = true
+
 
 # ═══════════════════════════════════════════════════════════════════
 # 4. POLICIES: Default-deny with credential protection

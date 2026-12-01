@@ -89,6 +89,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **The hardened presets now enable the cross-session schema checks.** `fortress.toml`
+  and `sandworm-hardened.toml` (both copies) set `governance.block_tool_drift = true`
+  and `[schema_poisoning] enabled = true`, with a comment on the false-positive a
+  legitimate schema upgrade causes and how to relax it.
+  `hardening_presets_enable_the_governance_denial_gates` now asserts both, and fails on
+  the presets as they were.
+  `schema_poisoning.block_on_major_change` is documented as having no effect: nothing
+  reads it, and `enabled = true` already blocks a major change on every transport.
+  Honouring `false` now would turn existing deployments audit-only, so it stays a
+  parsed no-op.
+- **MCPSEC A13/A14 never reached the evaluator, and Phase 72 shipped no validator.**
+  Checking whether the presets above fixed A14, as the reference result claimed they
+  would, showed they could not. Every A13 and A14 payload lacks a `function` field, so
+  `/api/evaluate` rejects it with 422 before any policy runs. Re-running A14 against
+  `vault` with `schema_poisoning` enabled gave the same four 422s. Following that up:
+  "grammar-validated injection" (`pattern` compiled to DFAs, Phase 72) was listed in
+  the README as a closed limitation, but Phase 72 added the eight benchmark vectors
+  and no code. The output-schema validator checks `type`, `required`, `properties` and
+  `additionalProperties` only; nothing enforces `pattern` or length constraints. The
+  closed-limitations list, the MCPSEC failure explanation, the v7.0 reference note,
+  the OSTIF scope and CLAUDE.md are corrected. Both gaps are now in Limitations and
+  the Roadmap. No benchmark payload was changed: that would change what the published
+  score measures, and is its own piece of work.
 - **`vellaveto-http-proxy` never built its config-gated detectors; four of the six
   still have no enforcement there.** Its `main.rs` set the circuit breaker, schema
   lineage, shadow agent, deputy, step-up auth and sampling detector fields of

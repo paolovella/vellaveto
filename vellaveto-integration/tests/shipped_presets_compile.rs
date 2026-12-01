@@ -270,6 +270,10 @@ fn hardening_presets_enable_the_governance_denial_gates() {
                 ("block_on_token_leakage", g.block_on_token_leakage),
                 ("block_on_memory_poisoning", g.block_on_memory_poisoning),
                 ("block_on_denial_of_wallet", g.block_on_denial_of_wallet),
+                // The cross-session schema checks: rug-pull detection alone
+                // cannot see a schema swapped between sessions.
+                ("block_tool_drift", g.block_tool_drift),
+                ("schema_poisoning.enabled", config.schema_poisoning.enabled),
             ] {
                 if !on {
                     failures.push(format!("[{label}] {preset}: {name} is not enabled"));

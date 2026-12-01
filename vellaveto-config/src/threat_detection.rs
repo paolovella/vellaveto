@@ -639,7 +639,12 @@ pub struct SchemaPoisoningConfig {
     #[serde(default = "default_max_tracked_schemas")]
     pub max_tracked_schemas: usize,
 
-    /// When true, block tools with major schema changes. Default: false.
+    /// Has no effect. Nothing reads it: with `enabled = true`, a major schema
+    /// change always flags the tool and later calls to it are denied, on every
+    /// transport. Honouring `false` now would turn existing deployments that
+    /// enabled detection into audit-only, so it is kept only so that existing
+    /// configs still parse. Use `governance.block_tool_drift` to block on any
+    /// change, not only a major one.
     #[serde(default)]
     pub block_on_major_change: bool,
 }
