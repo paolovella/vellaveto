@@ -25,6 +25,7 @@ mod helpers;
 mod inspection;
 pub mod origin;
 mod request_state;
+pub mod security_managers;
 mod server_request;
 pub mod smart_fallback;
 #[cfg(test)]

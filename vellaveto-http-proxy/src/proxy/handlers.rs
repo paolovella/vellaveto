@@ -2425,6 +2425,21 @@ pub async fn handle_mcp_post(
                                         // attacker who controls a fallback transport can exfiltrate
                                         // secrets or inject prompts undetected.
                                         let response_bytes = result.response;
+                                        if let Some(tool) =
+                                            super::call_chain::take_tracked_tool_call(
+                                                &state.sessions,
+                                                &session_id,
+                                                Some(&id),
+                                            )
+                                        {
+                                            let failed =
+                                                serde_json::from_slice::<Value>(&response_bytes)
+                                                    .map(|v| v.get("error").is_some())
+                                                    .unwrap_or(true);
+                                            super::helpers::record_circuit_outcome(
+                                                &state, &tool, failed,
+                                            );
+                                        }
                                         if let Ok(response_json) =
                                             serde_json::from_slice::<Value>(&response_bytes)
                                         {
@@ -2653,6 +2668,17 @@ pub async fn handle_mcp_post(
                                         } else {
                                             "cross_transport_fallback_failed"
                                         };
+                                        if let Some(tool) =
+                                            super::call_chain::take_tracked_tool_call(
+                                                &state.sessions,
+                                                &session_id,
+                                                Some(&id),
+                                            )
+                                        {
+                                            super::helpers::record_circuit_outcome(
+                                                &state, &tool, true,
+                                            );
+                                        }
                                         if let Some(ref gw) = state.gateway {
                                             if let Some(ref decision) = gateway_decision {
                                                 gw.record_failure(&decision.backend_id);
@@ -2757,6 +2783,19 @@ pub async fn handle_mcp_post(
                         )
                         .await
                     };
+
+                    // A reply the upstream path parsed has already recorded its
+                    // outcome and consumed the tracked call; anything still tracked
+                    // after a non-success status never produced a usable reply.
+                    if !response.status().is_success() {
+                        if let Some(tool) = super::call_chain::take_tracked_tool_call(
+                            &state.sessions,
+                            &session_id,
+                            Some(&id),
+                        ) {
+                            super::helpers::record_circuit_outcome(&state, &tool, true);
+                        }
+                    }
 
                     // Phase 20: Record backend health from response
                     if let Some(ref gw) = state.gateway {

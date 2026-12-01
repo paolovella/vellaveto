@@ -89,6 +89,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **`vellaveto-http-proxy` never built its config-gated detectors; four of the six
+  still have no enforcement there.** Its `main.rs` set the circuit breaker, schema
+  lineage, shadow agent, deputy, step-up auth and sampling detector fields of
+  `ProxyState` to `None` unconditionally, under a comment saying `vellaveto-server`
+  initialised them; the server does not embed this proxy, so on HTTP, WebSocket, gRPC and
+  SSE none of them ran whatever the config said. Fixed for the two with enforcement code:
+  - *Schema poisoning and tool drift* worked on stdio only, and the parity matrix had no
+    row for either. Every `tools/list` reply on the four transports now goes through one
+    `observe_tool_schemas` hook (shared `SchemaLineageTracker`), which flags the tool on a
+    major change, or on any change with `governance.block_tool_drift`, and audits
+    `schema_poisoning_detected` / `tool_drift_blocked`; the next `tools/call` is refused.
+    This catches a schema swapped *between* sessions, which rug-pull detection cannot: the
+    new session's first `tools/list` is its baseline.
+  - *The circuit breaker* was checked before forwarding but no outcome was ever recorded,
+    so it could not open. HTTP (JSON, SSE and the smart-fallback path), WebSocket and gRPC
+    now record a JSON-RPC `error` reply, a transport failure or a non-success status as a
+    failure, as stdio does.
+  - *Shadow agent, deputy and sampling detection* have enforcement on stdio only, and the
+    `[step_up_auth]` tracker only in the server's `/api/auth-level` routes. The proxy no
+    longer pretends otherwise: it leaves them unbuilt and logs a `SECURITY:` warning at
+    startup when config enables one. Recorded in the README Limitations.
+
+  Tests on each transport, each shown failing with its enforcement or recording line
+  removed and each with a control that passes the same traffic without the detector:
+  `{http,websocket,test_grpc}_schema_poisoning_across_sessions_blocks_the_tool`,
+  `http_tool_drift_blocks_only_with_block_tool_drift`,
+  `{http,websocket,test_grpc}_circuit_breaker_opens_after_upstream_failures` and its SSE
+  variant.
 - **Cleared three npm advisories published against unchanged code**, which turned
   `Dependency Audit (npm)` and `supply-chain-scan` red on this branch without any npm
   change in it. `react-router` 8.4.0 -> 8.5.3 in `admin-console` (GHSA-2rq8-3rm6-2w8f,

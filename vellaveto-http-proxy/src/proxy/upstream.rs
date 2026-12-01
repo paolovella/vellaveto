@@ -747,6 +747,13 @@ pub(super) async fn forward_to_upstream_url(
                                 response_json.get("id"),
                             );
                             tracked_response_tool_name = tracked_tool_name.clone();
+                            if let Some(ref tool) = tracked_tool_name {
+                                super::helpers::record_circuit_outcome(
+                                    state,
+                                    tool,
+                                    response_json.get("error").is_some(),
+                                );
+                            }
 
                             // Inspect for injection patterns in tool results
                             if let Some(result) = response_json.get("result") {
@@ -846,6 +853,8 @@ pub(super) async fn forward_to_upstream_url(
                                     &state.sessions,
                                     &state.audit,
                                     &state.known_tools,
+                                    state.schema_lineage.as_deref(),
+                                    state.governance.block_tool_drift,
                                 )
                                 .await;
 

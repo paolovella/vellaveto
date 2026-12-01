@@ -2022,6 +2022,24 @@ pub(super) fn protocol_rate_limit_security_context(source: &'static str) -> Runt
     })
 }
 
+/// Record a forwarded tool call's outcome on the circuit breaker.
+///
+/// The HTTP, WebSocket and gRPC paths checked the breaker (`can_proceed`) but
+/// never recorded an outcome, so a breaker enabled in config never opened on
+/// those transports. This mirrors the stdio relay: an upstream reply carrying a
+/// JSON-RPC `error`, or no usable reply at all (transport failure, non-success
+/// status), counts as a failure; any other reply counts as a success. It is
+/// keyed by tool name, as the `tools/call` check is.
+pub(super) fn record_circuit_outcome(state: &ProxyState, tool: &str, upstream_failed: bool) {
+    if let Some(ref cb) = state.circuit_breaker {
+        if upstream_failed {
+            cb.record_failure(tool);
+        } else {
+            cb.record_success(tool);
+        }
+    }
+}
+
 pub(super) fn circuit_breaker_security_context(action: &Action) -> RuntimeSecurityContext {
     guard_security_context(
         action,
@@ -2599,6 +2617,8 @@ pub(super) async fn extract_annotations_from_response(
     sessions: &SessionStore,
     audit: &AuditLogger,
     known_tools: &std::collections::HashSet<String>,
+    schema_lineage: Option<&vellaveto_mcp::schema_poisoning::SchemaLineageTracker>,
+    block_tool_drift: bool,
 ) {
     let param_header_bindings = extract_mcp_param_header_bindings_from_response(response);
 
@@ -2659,6 +2679,130 @@ pub(super) async fn extract_annotations_from_response(
 
     // Audit any detected events
     vellaveto_mcp::rug_pull::audit_rug_pull_events(&result, audit, "http_proxy").await;
+
+    if let Some(tracker) = schema_lineage {
+        observe_tool_schemas(
+            response,
+            session_id,
+            sessions,
+            audit,
+            tracker,
+            block_tool_drift,
+        )
+        .await;
+    }
+}
+
+/// Schema poisoning (OWASP ASI05) and tool drift on the HTTP, WebSocket and
+/// gRPC transports, mirroring the stdio relay's `tools/list` handling.
+///
+/// A major schema change flags the tool; with `governance.block_tool_drift`, any
+/// change does. A flagged tool is then refused at `tools/call` by the same
+/// session-plus-global flagged-tools check rug-pull detection uses, so the
+/// block survives session eviction.
+///
+/// Until this existed, the HTTP proxy binary never constructed a
+/// `SchemaLineageTracker` and nothing on these transports observed schemas,
+/// so `[schema_poisoning]` and `block_tool_drift` worked on stdio only.
+pub(super) async fn observe_tool_schemas(
+    response: &Value,
+    session_id: &str,
+    sessions: &SessionStore,
+    audit: &AuditLogger,
+    tracker: &vellaveto_mcp::schema_poisoning::SchemaLineageTracker,
+    block_tool_drift: bool,
+) {
+    use vellaveto_mcp::schema_poisoning::ObservationResult;
+
+    let Some(tools) = response
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(|t| t.as_array())
+    else {
+        return;
+    };
+    for tool in tools {
+        let Some(name) = tool.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let schema = tool.get("inputSchema").cloned().unwrap_or(json!({}));
+        let (event, flag_reason, verdict, details) = match tracker.observe_schema(name, &schema) {
+            ObservationResult::MajorChange { similarity, alert } => {
+                tracing::warn!(
+                    "SECURITY: Schema poisoning detected for tool '{}': similarity={:.2}",
+                    vellaveto_types::sanitize_for_log(name, 256),
+                    similarity
+                );
+                (
+                    "schema_poisoning_detected",
+                    "schema_poisoning",
+                    Verdict::Deny {
+                        reason: format!(
+                            "Schema poisoning detected: tool '{name}' schema changed (similarity={similarity:.2})"
+                        ),
+                    },
+                    json!({"tool": name, "similarity": similarity, "alert": format!("{alert:?}")}),
+                )
+            }
+            ObservationResult::MinorChange { similarity } if block_tool_drift => {
+                tracing::warn!(
+                    "SECURITY: Tool drift blocked for '{}': schema changed (similarity={:.2})",
+                    vellaveto_types::sanitize_for_log(name, 256),
+                    similarity
+                );
+                (
+                    "tool_drift_blocked",
+                    "tool_drift",
+                    Verdict::Deny {
+                        reason: format!(
+                            "Tool '{name}' schema drifted (similarity={similarity:.2})"
+                        ),
+                    },
+                    json!({"tool": name, "similarity": similarity}),
+                )
+            }
+            _ => continue,
+        };
+
+        if let Some(mut s) = sessions.get_mut(session_id) {
+            s.insert_flagged_tool(name.to_string());
+        }
+        sessions.flag_tool_globally(name.to_string());
+
+        let action = Action::new("vellaveto", event, details);
+        let safe_tool_name = vellaveto_types::sanitize_for_log(name, 256);
+        let security_context = tool_discovery_integrity_security_context(
+            &safe_tool_name,
+            ContextChannel::ToolOutput,
+            event,
+            true,
+        );
+        let envelope = build_secondary_acis_envelope_with_security_context(
+            &action,
+            &verdict,
+            DecisionOrigin::CapabilityEnforcement,
+            "http",
+            Some(session_id),
+            Some(&security_context),
+        );
+        if let Err(e) = audit
+            .log_entry_with_acis(
+                &action,
+                &verdict,
+                json!({
+                    "source": "http_proxy",
+                    "event": event,
+                    "tool": name,
+                    "flag_reason": flag_reason,
+                    "session": session_id,
+                }),
+                envelope,
+            )
+            .await
+        {
+            tracing::warn!("Failed to audit {}: {}", event, e);
+        }
+    }
 }
 
 /// Verify a tools/list response against the session's pinned manifest.

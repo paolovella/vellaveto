@@ -5905,6 +5905,8 @@ async fn test_tools_list_records_mcp_param_header_bindings() {
         &state.sessions,
         &state.audit,
         &state.known_tools,
+        None,
+        false,
     )
     .await;
 
@@ -5950,6 +5952,8 @@ async fn test_tools_list_records_rejected_mcp_param_header_binding() {
         &state.sessions,
         &state.audit,
         &state.known_tools,
+        None,
+        false,
     )
     .await;
 

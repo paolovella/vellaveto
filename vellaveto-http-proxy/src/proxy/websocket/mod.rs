@@ -5333,6 +5333,13 @@ async fn relay_upstream_to_client(
                     // Resolve tracked tool context for response-side schema checks.
                     let tracked_tool_name =
                         take_tracked_tool_call(&state.sessions, &session_id, json_val.get("id"));
+                    if let Some(ref tool) = tracked_tool_name {
+                        super::helpers::record_circuit_outcome(
+                            &state,
+                            tool,
+                            json_val.get("error").is_some(),
+                        );
+                    }
 
                     // SECURITY (FIND-R75-003): Track whether DLP or injection was detected
                     // (even in log-only mode) to gate memory_tracker.record_response().
@@ -5530,6 +5537,8 @@ async fn relay_upstream_to_client(
                                 &state.sessions,
                                 &state.audit,
                                 &state.known_tools,
+                                state.schema_lineage.as_deref(),
+                                state.governance.block_tool_drift,
                             )
                             .await;
 

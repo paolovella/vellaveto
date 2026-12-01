@@ -161,6 +161,14 @@ via `log_entry_with_acis` in the relay.
 | Rate limiting | — | Y | Y | Y | Y |
 | Output schema validation | Y | Y | Y | Y | Y |
 | Control char validation | Y | Y | Y | Y | Y |
+| Schema poisoning across sessions (`[schema_poisoning]`) | Y | Y | Y | Y | Y |
+| Tool drift (`governance.block_tool_drift`) | Y | Y | Y | Y | Y |
+| Circuit breaker — check before forwarding (`[circuit_breaker]`) | Y | Y | Y | Y | Y |
+| Circuit breaker — record call outcome (`tools/call`) | Y | Y | Y | Y | Y |
+| Shadow agent detection (`[shadow_agent]`) | Y | — | — | — | — |
+| Confused deputy (`[deputy]`) | Y | — | — | — | — |
+| Sampling detection (`[sampling_detection]`) | Y | — | — | — | — |
+| Step-up auth tracker (`[step_up_auth]`) | — | — | — | — | — |
 
 ### Notes on the rows above
 
@@ -196,6 +204,43 @@ query scan and denial-of-wallet run on all four transports and always write an
 audit entry, but they deny only when the matching `[governance] block_on_*`
 option is set, and all four default to `false`. A `Y` in those rows means the
 check runs and is audited on that transport, not that it blocks by default.
+
+**The config-gated detectors were never built by the HTTP proxy.**
+`vellaveto-http-proxy`'s `main.rs` set all six detector fields of `ProxyState`
+to `None`, under a comment saying `vellaveto-server` initialised them in
+server mode; the server does not embed this proxy, so on HTTP, WebSocket,
+gRPC and SSE none of them ran, whatever the config said.
+`proxy/security_managers.rs` now builds them from config. The six are not
+alike, though:
+
+- *Schema poisoning and tool drift* had no row here and no code on these
+  transports at all. Every `tools/list` reply now goes through the shared
+  `observe_tool_schemas` hook, which flags the tool (session and global) on a
+  major change, or on any change with `block_tool_drift`; the later
+  `tools/call` is refused by the existing flagged-tool check. What this adds
+  over rug-pull detection is memory *across* sessions: a schema swapped between
+  sessions is the new session's baseline, so rug-pull alone passes it.
+- *The circuit breaker* was checked before forwarding but no outcome was ever
+  recorded, so it could not open. An upstream reply with a JSON-RPC `error`, a
+  transport failure or a non-success status now counts as a failure, as on
+  stdio. The record is keyed by tool name, so it covers `tools/call`. The
+  `resources/read` check on these transports is keyed by URI and nothing
+  records under that key, so it still never opens on its own; stdio keys both
+  as `resources/read`. The outcome row is therefore `tools/call` only off stdio.
+- *Shadow agent, deputy, sampling detection and step-up auth* have a
+  `ProxyState` field that nothing on these transports reads. They are left
+  unbuilt, and the binary logs a `SECURITY:` warning at startup when config
+  enables one, rather than an "enabled" line for a check that does not run.
+  The `[step_up_auth]` tracker is not consumed on stdio either; only the
+  server's `/api/auth-level` routes use it. Policy conditions on an
+  `auth_level` identity claim are a separate thing: the engine evaluates them
+  on every transport.
+
+Tests, each shown failing with its recording or enforcement line removed:
+`*_schema_poisoning_across_sessions_blocks_the_tool`,
+`http_tool_drift_blocks_only_with_block_tool_drift` and
+`*_circuit_breaker_opens_after_upstream_failures*`, each with a control that
+passes the same traffic without the detector.
 
 **Denial-of-wallet keeps rate state in two places.** A per-session tracker on
 `RelayState` (stdio) or `SessionState` (the other three), plus — on HTTP,

@@ -429,9 +429,9 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13143 |
+| Rust tests | 13161 |
 | SDK tests | 1060 |
-| Total tests tracked by manifest | 14203 |
+| Total tests tracked by manifest | 14221 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
@@ -687,6 +687,18 @@ are hedged the way they are.
 - **DPoP is scoped to the HTTP proxy's OAuth path**, not every transport.
 - **A2A Agent Card signature enforcement runs on the A2A listener only.** The stdio relay
   does not verify cards, and the `a2a` feature is off by default.
+- **Shadow agent, confused-deputy and sampling detection run on stdio only.**
+  `vellaveto-http-proxy` (HTTP, WebSocket, gRPC, SSE) has no code that consumes them, so it
+  does not build them, and it logs a `SECURITY:` warning at startup if config enables one.
+  The `[step_up_auth]` tracker is used only by the server's `/api/auth-level` routes;
+  policy conditions on an `auth_level` identity claim are evaluated on every transport.
+  Until this release that proxy built *none* of its config-gated detectors, including the
+  circuit breaker and schema poisoning, which it now does; see
+  [`BOUNDARY_INVENTORY.md`](docs/BOUNDARY_INVENTORY.md) §7.
+- **Off stdio, the circuit breaker opens on `tools/call` failures only.** HTTP, WebSocket
+  and gRPC record outcomes per tool name, but their `resources/read` check is keyed by URI
+  and nothing records an outcome under that key, so it never opens on its own. stdio keys
+  both the check and the record as `resources/read`, so it does.
 - **`schema_poisoning` defaults to `false`**, which is why MCPSEC A14.1–A14.4 fail against the
   shipped `vault` preset rather than indicating a missing capability.
 - **Signed checkpoints are opt-in and need a persistent key.** Without
@@ -720,6 +732,11 @@ did not merely fail to block them, they never ran them; turning a gate on bought
 enforcement on one transport out of four. That is closed. They still ship **off by
 default** (see [Limitations](#limitations)), so a stock install detects and forwards; what
 changed is that setting a gate now applies everywhere a tool call is mediated.
+
+Schema poisoning, tool drift and the circuit breaker, which already denied on stdio, now
+run on HTTP, WebSocket and gRPC too; the HTTP proxy had never built them. Shadow-agent,
+deputy and sampling detection are the parity work still open: stdio enforces them, the
+HTTP proxy has no code that does.
 
 The remaining ~26 modules are the rest of this item. Per-transport coverage for every
 check is tracked in [docs/BOUNDARY_INVENTORY.md](docs/BOUNDARY_INVENTORY.md) Section 7.

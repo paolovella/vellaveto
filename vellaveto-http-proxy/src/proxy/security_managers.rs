@@ -1,0 +1,166 @@
+// Copyright 2026 Paolo Vella
+// SPDX-License-Identifier: BUSL-1.1
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE-BSL-1.1 file at the root of this repository.
+//
+// Change Date: Three years from the date of publication of this version.
+// Change License: MPL-2.0
+
+//! The config-gated detectors the HTTP proxy runs, built from `PolicyConfig`.
+//!
+//! `ProxyState` has fields for six detectors, and the `vellaveto-http-proxy`
+//! binary used to set all six to `None` unconditionally, under a comment saying
+//! they were "initialized via vellaveto-server when running in server mode".
+//! The server does not embed this proxy, so none of them ever ran here,
+//! whatever the config said.
+//!
+//! Checking the handlers showed the six are not alike. Only two are consumed on
+//! the HTTP, WebSocket and gRPC paths, so only those two are built here:
+//!
+//! - the **circuit breaker**, checked at `tools/call` on all three transports;
+//! - **schema lineage** (`[schema_poisoning]`, with `governance.block_tool_drift`),
+//!   observed on every `tools/list` response through the shared hook in
+//!   `helpers::extract_annotations_from_response`.
+//!
+//! The other four -- shadow agent, deputy, step-up auth and sampling detection --
+//! have a `ProxyState` field that nothing in this crate reads. The first three
+//! of those that have any enforcement at all have it in the stdio relay only.
+//! Building them here would only produce a log line claiming they were active,
+//! so they stay `None`, and enabling one in config logs a warning that it is not
+//! enforced on these transports.
+
+use std::sync::Arc;
+
+use vellaveto_config::PolicyConfig;
+use vellaveto_engine::circuit_breaker::CircuitBreakerManager;
+use vellaveto_mcp::schema_poisoning::SchemaLineageTracker;
+
+/// Detectors this proxy enforces, each `Some` only when its section is enabled.
+#[derive(Default)]
+pub struct SecurityManagers {
+    pub circuit_breaker: Option<Arc<CircuitBreakerManager>>,
+    pub schema_lineage: Option<Arc<SchemaLineageTracker>>,
+}
+
+impl SecurityManagers {
+    /// Build each enforced detector its config section enables, exactly as
+    /// `vellaveto-server` does, and warn about enabled ones this proxy does
+    /// not enforce.
+    pub fn from_config(config: &PolicyConfig) -> Self {
+        let managers = Self {
+            circuit_breaker: config.circuit_breaker.enabled.then(|| {
+                Arc::new(CircuitBreakerManager::with_config(
+                    config.circuit_breaker.failure_threshold,
+                    config.circuit_breaker.success_threshold,
+                    config.circuit_breaker.open_duration_secs,
+                    config.circuit_breaker.half_open_max_requests,
+                ))
+            }),
+            schema_lineage: config.schema_poisoning.enabled.then(|| {
+                Arc::new(SchemaLineageTracker::new(
+                    config.schema_poisoning.mutation_threshold,
+                    config.schema_poisoning.min_observations,
+                    config.schema_poisoning.max_tracked_schemas,
+                ))
+            }),
+        };
+
+        let enabled = managers.enabled_names();
+        if enabled.is_empty() {
+            tracing::info!("Config-gated detectors: none enabled");
+        } else {
+            tracing::info!("Config-gated detectors enabled: {}", enabled.join(", "));
+        }
+        for name in unenforced_but_enabled(config) {
+            tracing::warn!(
+                "SECURITY: [{name}] is enabled in config but is NOT enforced by \
+                 vellaveto-http-proxy (HTTP, WebSocket, gRPC); see the README Limitations"
+            );
+        }
+        managers
+    }
+
+    /// Names of the detectors that are active, for the startup log.
+    pub fn enabled_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.circuit_breaker.is_some() {
+            names.push("circuit_breaker");
+        }
+        if self.schema_lineage.is_some() {
+            names.push("schema_poisoning");
+        }
+        names
+    }
+}
+
+/// Config sections that are enabled but that this proxy does not enforce.
+pub fn unenforced_but_enabled(config: &PolicyConfig) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    if config.shadow_agent.enabled {
+        names.push("shadow_agent");
+    }
+    if config.deputy.enabled {
+        names.push("deputy");
+    }
+    if config.step_up_auth.enabled {
+        names.push("step_up_auth");
+    }
+    if config.sampling_detection.enabled {
+        names.push("sampling_detection");
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_from_config_default_enables_none() {
+        let config = PolicyConfig::default();
+        let managers = SecurityManagers::from_config(&config);
+        assert!(managers.enabled_names().is_empty());
+        assert!(unenforced_but_enabled(&config).is_empty());
+    }
+
+    #[test]
+    fn test_from_config_builds_the_enforced_detectors_when_enabled() {
+        let mut config = PolicyConfig::default();
+        config.circuit_breaker.enabled = true;
+        config.schema_poisoning.enabled = true;
+        let managers = SecurityManagers::from_config(&config);
+        assert_eq!(
+            managers.enabled_names(),
+            vec!["circuit_breaker", "schema_poisoning"]
+        );
+    }
+
+    #[test]
+    fn test_from_config_enables_only_the_section_that_is_on() {
+        let mut config = PolicyConfig::default();
+        config.schema_poisoning.enabled = true;
+        let managers = SecurityManagers::from_config(&config);
+        assert_eq!(managers.enabled_names(), vec!["schema_poisoning"]);
+    }
+
+    #[test]
+    fn test_unenforced_sections_are_named_not_built() {
+        let mut config = PolicyConfig::default();
+        config.shadow_agent.enabled = true;
+        config.deputy.enabled = true;
+        config.step_up_auth.enabled = true;
+        config.sampling_detection.enabled = true;
+        let managers = SecurityManagers::from_config(&config);
+        assert!(managers.enabled_names().is_empty());
+        assert_eq!(
+            unenforced_but_enabled(&config),
+            vec![
+                "shadow_agent",
+                "deputy",
+                "step_up_auth",
+                "sampling_detection"
+            ]
+        );
+    }
+}

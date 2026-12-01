@@ -15,7 +15,8 @@ This document records a lot of completed work, so read this first: the live list
 is **missing** is [Roadmap](README.md#roadmap) in the README. The headline gaps are the
 ~30 detection modules that run in advisory mode rather than blocking, the absence of any
 third-party security audit, 650 `cargo-vet` exemptions against an empty `audits.toml`,
-and Phase 3 (multi-agent containment), which has not started.
+shadow-agent, deputy and sampling detection having no enforcement on the HTTP proxy's
+transports (stdio only), and Phase 3 (multi-agent containment), which has not started.
 
 ---
 
@@ -392,7 +393,7 @@ Before opening large new tracks, the current dirty worktree should be reduced in
 - Task creator access enforcement: `require_task_creator_match` shipped in Phase 1
 - Extension registry enforcement: wired into relay in Phase 1
 - EU AI Act Art 50 transparency marking wired into relay
-- Tool drift blocking (`governance.block_tool_drift`) wired
+- Tool drift blocking (`governance.block_tool_drift`) wired — on stdio only until the HTTP proxy parity fix (HTTP/WS/gRPC/SSE), recorded in the CHANGELOG
 - ETDI signature verification + version pins + attestation chains wired
 - Manifest/rug-pull detection wired
 - 30 security modules activated from dead code sweep (all advisory mode)

@@ -726,6 +726,10 @@ async fn main() -> Result<()> {
     };
 
     // Build shared state
+    let security_managers =
+        vellaveto_http_proxy::proxy::security_managers::SecurityManagers::from_config(
+            &policy_config,
+        );
     let state = ProxyState {
         engine: Arc::new(engine),
         policies: Arc::new(policies),
@@ -798,12 +802,16 @@ async fn main() -> Result<()> {
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false),
 
-        // Phase 3.1 Security Managers - disabled by default in HTTP proxy
-        // These are initialized via vellaveto-server when running in server mode
-        circuit_breaker: None,
+        // Config-gated detectors. These used to be hard-coded to None under a
+        // comment saying vellaveto-server initialised them; the server does not
+        // embed this proxy, so they never ran here whatever the config said.
+        // Only the two this proxy enforces are built; for the other four,
+        // nothing on HTTP/WS/gRPC reads the field, so they stay None and
+        // SecurityManagers::from_config warns when config enables them.
+        circuit_breaker: security_managers.circuit_breaker,
+        schema_lineage: security_managers.schema_lineage,
         shadow_agent: None,
         deputy: None,
-        schema_lineage: None,
         auth_level: None,
         sampling_detector: None,
 
