@@ -1179,6 +1179,8 @@ impl AppState {
         action_fingerprint: Option<String>,
         containment_context: Option<ApprovalContainmentContext>,
     ) -> Result<String, ApprovalOpError> {
+        // Bind the approval to the policies in force when it was requested.
+        let policy_digest = Some(self.current_policy_digest()?);
         if let Some(ref cluster) = self.cluster {
             Ok(cluster
                 .approval_create_with_context(
@@ -1188,6 +1190,7 @@ impl AppState {
                     session_id,
                     action_fingerprint,
                     containment_context,
+                    policy_digest,
                 )
                 .await?)
         } else {
@@ -1200,9 +1203,21 @@ impl AppState {
                     session_id,
                     action_fingerprint,
                     containment_context,
+                    policy_digest,
                 )
                 .await?)
         }
+    }
+
+    /// Digest of the policy set in force (`vellaveto_canonical::policy_set_digest`).
+    ///
+    /// Read from the live snapshot on every call, so every reload path (SIGHUP,
+    /// file watcher, the policy API) is covered without each having to update a
+    /// cached value.
+    pub fn current_policy_digest(&self) -> Result<String, ApprovalOpError> {
+        let snapshot = self.policy_state.load();
+        vellaveto_canonical::policy_set_digest(&snapshot.policies)
+            .map_err(|e| ApprovalOpError::Internal(format!("policy digest: {e}")))
     }
 
     /// Get an approval by ID, dispatching to cluster backend if available.
@@ -1237,14 +1252,21 @@ impl AppState {
         session_id: Option<&str>,
         action_fingerprint: Option<&str>,
     ) -> Result<bool, ApprovalOpError> {
+        // Refused unless the approval was requested under the policies in force now.
+        let current_policy_digest = self.current_policy_digest()?;
         if let Some(ref cluster) = self.cluster {
             Ok(cluster
-                .approval_consume_approved(id, session_id, action_fingerprint)
+                .approval_consume_approved(
+                    id,
+                    session_id,
+                    action_fingerprint,
+                    &current_policy_digest,
+                )
                 .await?)
         } else {
             Ok(self
                 .approvals
-                .consume_approved(id, session_id, action_fingerprint)
+                .consume_approved(id, session_id, action_fingerprint, &current_policy_digest)
                 .await?)
         }
     }

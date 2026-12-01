@@ -113,7 +113,7 @@ VellaVeto enforces five boundary invariants at the runtime surface where agents 
 
 1. **No tool invocation without capability** — every side-effecting call is mediated through a shared evaluation pipeline, producing a structured ACIS decision envelope regardless of transport
 2. **Delegated capability is monotonic** — capability grants can only attenuate, never escalate; formally verified in Verus and Coq
-3. **Irreversible actions require signed approvals** — bound, replay-safe, single-use approvals with session and fingerprint binding
+3. **Irreversible actions require signed approvals** — bound, replay-safe, single-use approvals with session, fingerprint and policy-set binding
 4. **No cross-session leakage, coherent cross-session work** — session isolation is a product invariant, not best-effort; credential rotation, context window isolation, and stylometric normalization enforce unlinkability
 5. **Untrusted content cannot silently drive privileged actions** — [control/data channel separation](docs/CHANNEL_SEPARATION.md): untrusted tool responses auto-taint the session regardless of detection, intent scope declarations constrain action space, and behavioral sequence analysis catches anomalous patterns. These three layers compose into detection-independent defense
 
@@ -393,7 +393,7 @@ than a list of things that deny.
 | **Threat Detection** | 30+ detection layers: injection (Aho-Corasick + NFKC + obfuscation decode), tool squatting, rug pulls, schema poisoning, DLP, memory poisoning, multi-agent collusion, semantic output contracts, contagion controls, jailbreak patterns, token leakage, system prompt leak, browser agent attacks, output anomalies, denial-of-wallet, cascade failures, exfiltration path analysis, server fingerprint drift, goal drift, A2A integrity, NHI overpermission, agent baseline, prompt template injection, ETDI, MINJA, and containment-aware audit context. Maps to [OWASP Agentic Top 10](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/). | [Threat Model](docs/THREAT_MODEL.md) |
 | **Channel Separation** | Source-class auto-tainting (untrusted tool responses taint session regardless of detection), intent scope declarations (constrain tools/sinks per session with auto-narrowing on taint), behavioral sequence analysis (5 deterministic detectors for read→exfil, privilege escalation, tool diversity spikes, novel tools, action clustering). Three composing layers for detection-independent defense. | [Channel Separation](docs/CHANNEL_SEPARATION.md) |
 | **Identity & Access** | OAuth 2.1/JWT, OIDC/SAML (IdP-initiated), RBAC (4 roles, 14 perms), ABAC with forbid-overrides, capability delegation, DPoP (RFC 9449) on the HTTP proxy's OAuth path, non-human identity lifecycle. | [IAM](docs/IAM.md) |
-| **Approval Gates** | Bound, replay-safe, single-use approvals with session + fingerprint binding. Irreversible actions classified and gated. Human-readable fact summaries, lineage drift invalidation, structured containment context, trust/taint summaries, and risk scores preserved through pending, approve, and deny flows. | [Security Model](docs/SECURITY_MODEL.md) |
+| **Approval Gates** | Bound, replay-safe, single-use approvals with session + fingerprint binding, valid only under the policy set they were requested under. Irreversible actions classified and gated. Human-readable fact summaries, lineage drift invalidation, structured containment context, trust/taint summaries, and risk scores preserved through pending, approve, and deny flows. | [Security Model](docs/SECURITY_MODEL.md) |
 | **Discovery** | Auto-discover MCP servers, tools, resources via topology graph. Detect drift, tool shadowing, namespace collisions. Topology guard as pre-policy filter. | [Architecture](#architecture) |
 | **Audit & Compliance** | Tamper-evident logs (SHA-256 + Merkle + Ed25519), ACIS decision envelopes, ZK proofs (Pedersen + Groth16), OTel-compatible span export, Annex IV documentation generator, Article 73 incident reports with cross-regulation deadlines, FRIA data export, evidence packs for 12 frameworks. | [Compliance](docs/COMPLIANCE.md) |
 | **Session Isolation** | Per-session PII mapping tables, credential rotation, context window isolation, and stylometric normalization, so a placeholder or credential from one session is meaningless in another. Correlation headers can be withheld from upstream (`shield.strip_privacy_headers`). Traffic padding (`shield.traffic_padding`) is negotiated per client: only a client sending `X-Vellaveto-Padding: v1` gets padded responses, and no shipped client does yet. | [Consumer Shield](examples/presets/consumer-shield.toml) |
@@ -429,9 +429,9 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13172 |
+| Rust tests | 13182 |
 | SDK tests | 1060 |
-| Total tests tracked by manifest | 14232 |
+| Total tests tracked by manifest | 14242 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
@@ -693,6 +693,19 @@ are hedged the way they are.
   and gRPC record outcomes per tool name, but their `resources/read` check is keyed by URI
   and nothing records an outcome under that key, so it never opens on its own. stdio keys
   both the check and the record as `resources/read`, so it does.
+- **Approvals are bound to the policy set, which has operational costs.** An approval
+  records the digest of the policies it was requested under, and consumption refuses
+  it once they differ (`vellaveto_canonical::policy_set_digest`, checked in the
+  local store and in the Redis Lua script). Consequences:
+  - Any policy change invalidates every outstanding approval, including an unrelated
+    edit; there is no notion of a change that does not affect a given approval.
+  - Approvals pending when upgrading to this release have no digest and are refused,
+    so they have to be re-requested.
+  - In a cluster, a node whose policies differ from the creating node's, for example
+    during a staggered reload, refuses that node's approvals.
+  - The check runs beside the Verus-verified consumption kernel
+    (`verified_approval_consumption`), not inside it, so it is tested but not formally
+    modelled.
 - **Output-schema validation checks structure, not value constraints.** `type`, `required`,
   `properties` and `additionalProperties: false` are enforced on `structuredContent`;
   `pattern`, `minLength`/`maxLength`, `enum` and numeric bounds are not. This used to be

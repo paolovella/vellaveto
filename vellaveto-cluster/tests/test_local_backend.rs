@@ -34,6 +34,9 @@ fn make_backend() -> (Arc<dyn ClusterBackend>, TempDir) {
     (backend, tmp)
 }
 
+/// A policy digest for tests (the store checks format and equality only).
+const TEST_POLICY_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 fn make_action() -> Action {
     Action::new(
         "test-tool",
@@ -60,7 +63,15 @@ async fn test_create_and_get_approval() {
     let (backend, _tmp) = make_backend();
 
     let id = backend
-        .approval_create(make_action(), "needs review".to_string(), None, None, None)
+        .approval_create_with_context(
+            make_action(),
+            "needs review".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
+        )
         .await
         .expect("create should succeed");
 
@@ -88,6 +99,7 @@ async fn test_create_and_get_approval_with_containment_context() {
             None,
             None,
             Some(make_containment_context()),
+            Some(TEST_POLICY_DIGEST.to_string()),
         )
         .await
         .expect("create should succeed");
@@ -104,7 +116,15 @@ async fn test_approve_approval() {
     let (backend, _tmp) = make_backend();
 
     let id = backend
-        .approval_create(make_action(), "needs review".to_string(), None, None, None)
+        .approval_create_with_context(
+            make_action(),
+            "needs review".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
+        )
         .await
         .unwrap();
 
@@ -124,7 +144,15 @@ async fn test_deny_approval() {
     let (backend, _tmp) = make_backend();
 
     let id = backend
-        .approval_create(make_action(), "needs review".to_string(), None, None, None)
+        .approval_create_with_context(
+            make_action(),
+            "needs review".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
+        )
         .await
         .unwrap();
 
@@ -166,7 +194,15 @@ async fn test_double_approve_returns_already_resolved() {
     let (backend, _tmp) = make_backend();
 
     let id = backend
-        .approval_create(make_action(), "needs review".to_string(), None, None, None)
+        .approval_create_with_context(
+            make_action(),
+            "needs review".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
+        )
         .await
         .unwrap();
 
@@ -194,16 +230,26 @@ async fn test_list_pending_approvals() {
 
     // Create two approvals
     backend
-        .approval_create(make_action(), "reason 1".to_string(), None, None, None)
+        .approval_create_with_context(
+            make_action(),
+            "reason 1".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
+        )
         .await
         .unwrap();
     let id2 = backend
-        .approval_create(
+        .approval_create_with_context(
             Action::new("tool2", "func2", serde_json::json!({})),
             "reason 2".to_string(),
             None,
             None,
             None,
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
         )
         .await
         .unwrap();
@@ -224,7 +270,15 @@ async fn test_pending_count() {
     assert_eq!(backend.approval_pending_count().await.unwrap(), 0);
 
     backend
-        .approval_create(make_action(), "reason".to_string(), None, None, None)
+        .approval_create_with_context(
+            make_action(),
+            "reason".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
+        )
         .await
         .unwrap();
 
@@ -265,7 +319,15 @@ async fn test_expire_stale_approvals() {
     let backend: Arc<dyn ClusterBackend> = Arc::new(LocalBackend::new(store));
 
     backend
-        .approval_create(make_action(), "expiring".to_string(), None, None, None)
+        .approval_create_with_context(
+            make_action(),
+            "expiring".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
+        )
         .await
         .unwrap();
 
@@ -285,12 +347,14 @@ async fn test_self_approval_prevention() {
 
     // Create an approval with a known requester
     let id = backend
-        .approval_create(
+        .approval_create_with_context(
             make_action(),
             "needs review".to_string(),
             Some("alice".to_string()),
             None,
             None,
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
         )
         .await
         .unwrap();
@@ -322,11 +386,27 @@ async fn test_deduplication() {
     // Create the same approval twice — should return the same ID (dedup)
     let action = make_action();
     let id1 = backend
-        .approval_create(action.clone(), "reason".to_string(), None, None, None)
+        .approval_create_with_context(
+            action.clone(),
+            "reason".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
+        )
         .await
         .unwrap();
     let id2 = backend
-        .approval_create(action, "reason".to_string(), None, None, None)
+        .approval_create_with_context(
+            action,
+            "reason".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
+        )
         .await
         .unwrap();
 
@@ -342,12 +422,14 @@ async fn test_consume_approved_succeeds() {
     let fingerprint = "abc123def456abc123def456abc123def456abc123def456abc123def456abcd";
 
     let id = backend
-        .approval_create(
+        .approval_create_with_context(
             action,
             "needs review".to_string(),
             Some("requester".to_string()),
             Some("sess-1".to_string()),
             Some(fingerprint.to_string()),
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
         )
         .await
         .unwrap();
@@ -357,7 +439,7 @@ async fn test_consume_approved_succeeds() {
 
     // Consume should succeed with matching fingerprint and session
     let consumed = backend
-        .approval_consume_approved(&id, Some("sess-1"), Some(fingerprint))
+        .approval_consume_approved(&id, Some("sess-1"), Some(fingerprint), TEST_POLICY_DIGEST)
         .await
         .expect("consume should succeed");
     assert!(consumed, "approved approval should be consumable");
@@ -367,12 +449,14 @@ async fn test_consume_approved_succeeds() {
 async fn test_consume_approved_wrong_fingerprint_fails() {
     let (backend, _tmp) = make_backend();
     let id = backend
-        .approval_create(
+        .approval_create_with_context(
             make_action(),
             "reason".to_string(),
             Some("requester".to_string()),
             None,
             Some("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6abcd".to_string()),
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
         )
         .await
         .unwrap();
@@ -384,6 +468,7 @@ async fn test_consume_approved_wrong_fingerprint_fails() {
             &id,
             None,
             Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            TEST_POLICY_DIGEST,
         )
         .await
         .expect("should return Ok(false) for wrong fingerprint");
@@ -394,12 +479,14 @@ async fn test_consume_approved_wrong_fingerprint_fails() {
 async fn test_consume_approved_not_approved_fails() {
     let (backend, _tmp) = make_backend();
     let id = backend
-        .approval_create(
+        .approval_create_with_context(
             make_action(),
             "reason".to_string(),
             None,
             None,
             Some("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef".to_string()),
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
         )
         .await
         .unwrap();
@@ -410,6 +497,7 @@ async fn test_consume_approved_not_approved_fails() {
             &id,
             None,
             Some("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"),
+            TEST_POLICY_DIGEST,
         )
         .await
         .expect("should return Ok(false) for non-Approved");
@@ -420,12 +508,14 @@ async fn test_consume_approved_not_approved_fails() {
 async fn test_consume_approved_double_consume_fails() {
     let (backend, _tmp) = make_backend();
     let id = backend
-        .approval_create(
+        .approval_create_with_context(
             make_action(),
             "reason".to_string(),
             Some("req".to_string()),
             None,
             Some("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef".to_string()),
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
         )
         .await
         .unwrap();
@@ -438,6 +528,7 @@ async fn test_consume_approved_double_consume_fails() {
             &id,
             None,
             Some("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"),
+            TEST_POLICY_DIGEST,
         )
         .await
         .unwrap();
@@ -449,6 +540,7 @@ async fn test_consume_approved_double_consume_fails() {
             &id,
             None,
             Some("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"),
+            TEST_POLICY_DIGEST,
         )
         .await
         .unwrap();
@@ -461,12 +553,14 @@ async fn test_consume_approved_dedup_cleared() {
     let action = make_action();
 
     let id = backend
-        .approval_create(
+        .approval_create_with_context(
             action.clone(),
             "reason".to_string(),
             Some("req".to_string()),
             None,
             Some("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef".to_string()),
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
         )
         .await
         .unwrap();
@@ -477,6 +571,7 @@ async fn test_consume_approved_dedup_cleared() {
             &id,
             None,
             Some("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"),
+            TEST_POLICY_DIGEST,
         )
         .await
         .unwrap();
@@ -485,12 +580,14 @@ async fn test_consume_approved_dedup_cleared() {
     // After consumption, creating the same approval again should get a NEW id
     // (not the consumed one), proving dedup entry was cleaned up.
     let id2 = backend
-        .approval_create(
+        .approval_create_with_context(
             action,
             "reason".to_string(),
             Some("req".to_string()),
             None,
             Some("abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890".to_string()),
+            None,
+            Some(TEST_POLICY_DIGEST.to_string()),
         )
         .await
         .unwrap();

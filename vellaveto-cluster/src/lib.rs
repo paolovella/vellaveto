@@ -121,11 +121,15 @@ pub trait ClusterBackend: Send + Sync {
             session_id,
             action_fingerprint,
             None,
+            None,
         )
         .await
     }
 
-    /// Create a new pending approval with optional semantic-containment context.
+    /// Create a new pending approval with optional semantic-containment context,
+    /// bound to `policy_digest` (`vellaveto_canonical::policy_set_digest` of the
+    /// policies in force). An approval created without one is never consumable.
+    #[allow(clippy::too_many_arguments)]
     async fn approval_create_with_context(
         &self,
         action: vellaveto_types::Action,
@@ -134,6 +138,7 @@ pub trait ClusterBackend: Send + Sync {
         session_id: Option<String>,
         action_fingerprint: Option<String>,
         containment_context: Option<ApprovalContainmentContext>,
+        policy_digest: Option<String>,
     ) -> Result<String, ClusterError>;
 
     /// Get an approval by ID.
@@ -145,13 +150,15 @@ pub trait ClusterBackend: Send + Sync {
     /// Consume an approved approval exactly once for a matching request scope.
     ///
     /// Returns `Ok(true)` when the approval was consumed, `Ok(false)` when the
-    /// approval exists but is not usable for this request, and `Err` on backend
-    /// or lookup failures.
+    /// approval exists but is not usable for this request (including one granted
+    /// under a different policy set than `current_policy_digest`, or with none
+    /// recorded), and `Err` on backend or lookup failures.
     async fn approval_consume_approved(
         &self,
         id: &str,
         session_id: Option<&str>,
         action_fingerprint: Option<&str>,
+        current_policy_digest: &str,
     ) -> Result<bool, ClusterError>;
 
     /// Deny a pending approval. Returns the updated approval.

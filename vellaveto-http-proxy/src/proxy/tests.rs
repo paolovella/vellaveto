@@ -3162,6 +3162,7 @@ async fn test_presented_resource_approval_match_rejects_consumed_approval() {
             Some(session_scope_binding.clone()),
             Some(action_fingerprint.clone()),
             None,
+            crate::proxy::helpers::current_policy_digest(&state),
         )
         .await
         .expect("create approval");
@@ -3175,6 +3176,7 @@ async fn test_presented_resource_approval_match_rejects_consumed_approval() {
                 &approval_id,
                 Some(session_scope_binding.as_str()),
                 Some(action_fingerprint.as_str()),
+                &crate::proxy::helpers::current_policy_digest(&state).expect("policy digest"),
             )
             .await
             .expect("consume approval"),

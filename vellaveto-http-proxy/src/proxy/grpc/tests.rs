@@ -2540,6 +2540,7 @@ async fn test_grpc_unary_presented_tool_approval_is_consumed_once_and_replay_den
             Some(session_scope_binding.clone()),
             Some(vellaveto_engine::acis::fingerprint_action(&action)),
             None,
+            crate::proxy::helpers::current_policy_digest(&state),
         )
         .await
         .expect("create approval");

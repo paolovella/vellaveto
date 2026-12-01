@@ -1097,12 +1097,18 @@ async fn test_consume_presented_approval_accepts_once_and_rejects_replay() {
         .approval_store
         .as_ref()
         .unwrap()
-        .create(
+        .create_with_context(
             action.clone(),
             "Approval required".to_string(),
             Some("user-1".to_string()),
             Some(session_scope_binding),
             Some(vellaveto_engine::acis::fingerprint_action(&action)),
+            None,
+            Some(
+                crate::proxy::helpers::current_policy_digest(&state)
+                    .expect("policy digest")
+                    .to_string(),
+            ),
         )
         .await
         .unwrap();
@@ -1170,6 +1176,7 @@ async fn test_consume_presented_approval_rejects_provenance_drift() {
                 session_scope_binding: Some(session_scope_binding.clone()),
                 ..vellaveto_approval::ApprovalContainmentContext::default()
             }),
+            crate::proxy::helpers::current_policy_digest(&state),
         )
         .await
         .unwrap();

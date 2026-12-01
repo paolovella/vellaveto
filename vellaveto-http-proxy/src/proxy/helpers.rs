@@ -2404,11 +2404,14 @@ pub(super) async fn consume_presented_approval(
             return Err(());
         }
     }
+    // Refused unless requested under the policies this proxy enforces.
+    let current_policy_digest = current_policy_digest(state).ok_or(())?;
     match store
         .consume_approved(
             approval_id,
             Some(session_scope_binding.as_str()),
             Some(action_fingerprint.as_str()),
+            &current_policy_digest,
         )
         .await
     {
@@ -2428,6 +2431,19 @@ pub(super) async fn consume_presented_approval(
                 "Presented approval consume failed"
             );
             Err(())
+        }
+    }
+}
+
+/// Digest of the policies this proxy enforces, which approvals are bound to.
+/// `None` only if it cannot be computed: an approval created then has no digest
+/// and can never be consumed (fail-closed).
+pub(super) fn current_policy_digest(state: &ProxyState) -> Option<String> {
+    match vellaveto_canonical::policy_set_digest(&state.policies) {
+        Ok(digest) => Some(digest),
+        Err(e) => {
+            tracing::error!("Failed to compute policy digest (fail-closed): {}", e);
+            None
         }
     }
 }
@@ -2464,6 +2480,7 @@ pub(super) async fn create_pending_approval_with_context(
             session_scope_binding,
             Some(fingerprint_action(action)),
             containment_context,
+            current_policy_digest(state),
         )
         .await
     {

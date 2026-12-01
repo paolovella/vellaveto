@@ -340,10 +340,13 @@ creating a new pending approval.
 - If the approval is session-bound, the current `context.session_id` must match.
 - The approval must be bound to the exact action fingerprint computed from the
   sanitized request.
+- The approval must have been requested under the policy set in force now. Each
+  approval records `policy_digest`, the digest of the loaded policies, and any
+  policy change (reload or API edit) makes every earlier approval unusable.
 - A successful allow consumes the approval; later replays of the same
   `approval_id` fail closed.
-- Pending, denied, consumed, expired, legacy-unbound, or mismatched approvals
-  fail closed as `Deny`.
+- Pending, denied, consumed, expired, legacy-unbound, policy-changed, or
+  mismatched approvals fail closed as `Deny`.
 
 **Example: Reuse a Single Approved Approval**
 

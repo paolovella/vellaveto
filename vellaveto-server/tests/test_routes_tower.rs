@@ -1807,6 +1807,74 @@ async fn evaluate_with_approved_approval_header_allows_same_action() {
     assert_eq!(json["approval_id"], approval_id);
 }
 
+/// An approval only authorizes under the policies it was requested under
+/// (Ullr T17). Same flow as `evaluate_with_approved_approval_header_allows_same_action`,
+/// which is the control, except that the policy set changes between approval and
+/// presentation: the approval must be refused, left unconsumed, and audited.
+#[tokio::test]
+async fn evaluate_refuses_approval_granted_under_a_different_policy_set() {
+    let (state, tmp) = make_approval_state();
+    let approval_id = create_pending_approval(&state).await;
+    approve_pending_approval(&state, &approval_id).await;
+
+    // A policy reload that leaves this action's verdict unchanged
+    // (still RequireApproval) but changes the policy set.
+    let before = state.policy_state.load_full();
+    let mut policies = before.policies.clone();
+    policies.push(Policy {
+        id: "net:fetch".to_string(),
+        name: "Block fetches".to_string(),
+        policy_type: PolicyType::Deny,
+        priority: 5,
+        path_rules: None,
+        network_rules: None,
+    });
+    state
+        .policy_state
+        .store(Arc::new(vellaveto_server::PolicySnapshot {
+            engine: PolicyEngine::new(false),
+            policies,
+            compliance_config: Default::default(),
+        }));
+
+    let body = serde_json::to_string(&sensitive_delete_action("/important")).unwrap();
+    let resp = routes::build_router(state.clone())
+        .oneshot(
+            Request::post("/api/evaluate")
+                .header("content-type", "application/json")
+                .header("x-vellaveto-approval-id", &approval_id)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        json["verdict"].get("Deny").is_some(),
+        "approval from before the policy change was honoured: {json}"
+    );
+
+    let approval = state.get_approval(&approval_id).await.unwrap();
+    assert_eq!(
+        approval.status,
+        ApprovalStatus::Approved,
+        "must not be consumed"
+    );
+
+    state.audit.sync().await.unwrap();
+    let log = std::fs::read_to_string(tmp.path().join("audit.log")).unwrap();
+    assert!(
+        log.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .any(|e| e["verdict"].get("Deny").is_some() && e.to_string().contains(&approval_id)),
+        "the refused approval was not audited"
+    );
+}
+
 #[tokio::test]
 async fn evaluate_with_approved_approval_header_is_single_use() {
     let (state, _tmp) = make_approval_state();
@@ -2162,6 +2230,7 @@ async fn approval_list_pending_includes_containment_context() {
                 execution_is_ephemeral: true,
                 counterfactual_review_required: true,
             }),
+            None,
         )
         .await
         .unwrap();

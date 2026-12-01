@@ -153,6 +153,7 @@ via `log_entry_with_acis` in the relay.
 | Token/credential leakage (`token_leakage`) | Y | Y | Y | Y | — |
 | Denial-of-wallet (`denial_of_wallet`) | Y | Y | Y | Y | — |
 | Approval gate | Y | Y | Y | Y | Y |
+| Approval bound to the policy-set digest | Y | Y | Y | Y | Y |
 | ABAC evaluation | Y | Y | Y | Y | Y |
 | Session binding | Y | Y | Y | Y | Y |
 | Agent identity validation | Y | Y | Y | Y | Y |

@@ -7700,11 +7700,14 @@ async fn assert_ws_tool_approval_persists_clamped_transport_provenance(
     let _ = client_ws.close(None).await;
 }
 
+/// Seed an approved approval bound to `policies`, the set the proxy enforces:
+/// an approval is only consumable under the policy digest it was created with.
 async fn seed_approved_presented_approval(
     store: &ApprovalStore,
     requested_by: &str,
     session_scope_binding: &str,
     action: &vellaveto_types::Action,
+    policies: &[Policy],
 ) -> String {
     let approval_id = store
         .create_with_context(
@@ -7714,6 +7717,7 @@ async fn seed_approved_presented_approval(
             Some(session_scope_binding.to_string()),
             Some(vellaveto_engine::acis::fingerprint_action(action)),
             None,
+            Some(vellaveto_canonical::policy_set_digest(policies).expect("policy digest")),
         )
         .await
         .expect("create approval");
@@ -7767,6 +7771,7 @@ async fn http_presented_tool_approval_is_consumed_once_and_replay_denied() {
         "http-agent",
         &session_scope_binding,
         &action,
+        &state.policies,
     )
     .await;
 
@@ -7901,6 +7906,7 @@ async fn http_presented_task_approval_is_consumed_once_and_replay_denied() {
         "http-task-agent",
         &session_scope_binding,
         &action,
+        &state.policies,
     )
     .await;
 
@@ -8040,6 +8046,7 @@ async fn http_presented_extension_approval_is_consumed_once_and_replay_denied() 
         "http-extension-agent",
         &session_scope_binding,
         &action,
+        &state.policies,
     )
     .await;
 
@@ -8166,6 +8173,7 @@ async fn ws_presented_tool_approval_is_consumed_once_and_replay_denied() {
         "ws-agent",
         &session_scope_binding,
         &action,
+        &state.policies,
     )
     .await;
 

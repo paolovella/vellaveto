@@ -89,6 +89,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **An approval no longer outlives the policy it was granted under (Ullr T17).** An
+  approval granted under one policy set could be consumed after the policies changed,
+  so a human's yes to "delete this under rules X" still authorized the action under
+  rules Y. Shown end to end: `evaluate_refuses_approval_granted_under_a_different_policy_set`
+  (server tower suite) presents an approval after a reload and got `Allow` with the
+  check disabled.
+
+  New `vellaveto_canonical::policy_set_digest` (SHA-256 over canonical JSON, domain
+  separated). It is threaded explicitly through the approval API:
+  - `PendingApproval.policy_digest` records the digest. `create_with_context` and
+    `ClusterBackend::approval_create_with_context` take it.
+  - `consume_approved` and `ClusterBackend::approval_consume_approved` take the current
+    digest as a required argument. They refuse a mismatch, and an approval with no
+    digest. Approvals pending at upgrade are refused, and must be re-requested.
+  - The digest-less `create` still exists, but what it creates can be resolved, never
+    consumed.
+  - Dedup no longer hands back a pending approval from before a policy change.
+  - The Redis backend checks the digest inside its consume Lua script, and mixes it
+    into its dedup hash.
+  - The server, the HTTP proxy and the stdio relay compute the digest from the policy
+    set they evaluate with, at each create and consume. The server reads its live
+    snapshot, so every reload path is covered without caching.
+
+  Tests:
+  - store unit tests: a policy change, a missing digest, dedup across digests, malformed
+    digests;
+  - a local-backend delegation test;
+  - `test_redis_policy_digest`, run against a live `redis-server`
+    (`VELLAVETO_TEST_REDIS_URL`; skipped without one);
+  - the server end-to-end test.
+
+  Each check was mutation-tested: the store check, the dedup condition, the Lua check
+  and the Redis dedup binding. The check sits beside the Verus-verified consumption
+  kernel, not inside it. Operational costs are in the README Limitations.
 - **Audit checkpoints on every binary, under a key that survives a restart.** Tail
   truncation of an audit log is detected against signed checkpoints, which record how
   many entries they covered. Two things undermined that:

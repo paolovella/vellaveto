@@ -302,7 +302,7 @@ Replay protection is not uniform across the codebase. Where it matters:
 
 | Surface | Replay defence |
 |---|---|
-| **Approvals** | Single-use. A successful allow transitions the approval to `Consumed`; reuse fails closed, with session and action-fingerprint binding. |
+| **Approvals** | Single-use. A successful allow transitions the approval to `Consumed`; reuse fails closed, with session and action-fingerprint binding. An approval records the digest of the policy set it was requested under and is refused once the policies change. |
 | **DPoP (HTTP proxy)** | Full RFC 9449: `jti` cache keyed with `ath` when token binding is present, plus `iat` skew and exp/nbf checks. This is the working implementation — the `DpopVerifier` in `vellaveto-server` fails closed pending JOSE verification and is not wired into any route, and the NHI DPoP path performs protocol-level checks only, without signature verification or an `iat` check. |
 | **SAML assertions** | Assertion-ID deduplication cache, 1-hour TTL, 100k capacity. Note that `InResponseTo` validation is only reachable for SP-initiated flows, which are not implemented — only IdP-initiated SSO works, and replay defence there rests on the assertion-ID cache. |
 | **MCP task resume** | Nonce cache with **FIFO eviction at a count cap**. An attacker who emits `max_nonces` fresh nonces evicts older entries and can then replay one. Tracked as DOC-CRED-6. |

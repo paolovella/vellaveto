@@ -45,6 +45,7 @@ impl ClusterBackend for LocalBackend {
         session_id: Option<String>,
         action_fingerprint: Option<String>,
         containment_context: Option<ApprovalContainmentContext>,
+        policy_digest: Option<String>,
     ) -> Result<String, ClusterError> {
         Ok(self
             .approvals
@@ -55,6 +56,7 @@ impl ClusterBackend for LocalBackend {
                 session_id,
                 action_fingerprint,
                 containment_context,
+                policy_digest,
             )
             .await?)
     }
@@ -79,10 +81,11 @@ impl ClusterBackend for LocalBackend {
         id: &str,
         session_id: Option<&str>,
         action_fingerprint: Option<&str>,
+        current_policy_digest: &str,
     ) -> Result<bool, ClusterError> {
         Ok(self
             .approvals
-            .consume_approved(id, session_id, action_fingerprint)
+            .consume_approved(id, session_id, action_fingerprint, current_policy_digest)
             .await?)
     }
 
@@ -252,20 +255,28 @@ mod tests {
 
         let action = test_action();
         let fingerprint = "a".repeat(64);
+        let digest = "b".repeat(64);
         let id = backend
-            .approval_create(
+            .approval_create_with_context(
                 action,
                 "review this".to_string(),
                 None,
                 None,
                 Some(fingerprint.clone()),
+                None,
+                Some(digest.clone()),
             )
             .await
             .unwrap();
         backend.approval_approve(&id, "admin").await.unwrap();
 
+        // A different policy set: refused, and the approval is not consumed.
+        assert!(!backend
+            .approval_consume_approved(&id, None, Some(fingerprint.as_str()), &"c".repeat(64))
+            .await
+            .unwrap());
         assert!(backend
-            .approval_consume_approved(&id, None, Some(fingerprint.as_str()))
+            .approval_consume_approved(&id, None, Some(fingerprint.as_str()), &digest)
             .await
             .unwrap());
         assert_eq!(
