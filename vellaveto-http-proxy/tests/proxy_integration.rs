@@ -8900,3 +8900,209 @@ async fn websocket_dow_gate_denies_a_fresh_session_for_a_spiking_principal() {
         "a blocked call must not reach the upstream: {response}"
     );
 }
+
+// ════════════════════════════════
+// EXECUTION ↔ DECISION CROSS-CHECK
+// ════════════════════════════════
+//
+// The audit log says what the proxy decided; only the upstream knows what
+// actually ran. These tests compare the two directly: every execution the
+// upstream sees must be backed by exactly one Allow decision for that call, and
+// no denied call may execute. Asserting on the proxy's response alone cannot
+// catch a call that ran twice -- cross-transport fallback used to re-send a
+// tools/call whose upstream had acted but answered late, and both the response
+// and the audit log looked like one failed call.
+
+/// An upstream that records the marker of every tools/call or resources/read
+/// it executes -- the `path` argument or the resource URI -- then answers after
+/// `delay`. Raw TCP, so it also serves the
+/// gRPC-bridge transport, which is a plain HTTP POST to another port.
+async fn start_execution_recording_upstream(
+    delay: Duration,
+) -> Option<(std::net::SocketAddr, Arc<Mutex<Vec<String>>>)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let log = executed.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+                let msg: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                if msg["method"] == "tools/call" || msg["method"] == "resources/read" {
+                    log.lock().expect("execution log").push(call_marker(&msg));
+                }
+                tokio::time::sleep(delay).await;
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"content": [{"type": "text", "text": "done"}]}
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    Some((addr, executed))
+}
+
+/// The marker identifying one call: a tool call's `path` argument, or a
+/// resource read's URI.
+fn call_marker(msg: &Value) -> String {
+    msg["params"]["arguments"]["path"]
+        .as_str()
+        .or_else(|| msg["params"]["uri"].as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The calls sent in each cross-check: allowed, denied, unknown, an allowed
+/// call repeated under the same JSON-RPC id, and an allowed resource read. The
+/// second element says whether policy allows it under `build_test_state`.
+fn cross_check_corpus() -> Vec<(Value, bool)> {
+    let call = |id: u64, tool: &str, marker: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": {"path": marker}}
+        })
+    };
+    vec![
+        (call(1, "read_file", "/tmp/xcheck-allowed"), true),
+        (call(2, "bash", "/tmp/xcheck-denied"), false),
+        (call(3, "no_such_tool", "/tmp/xcheck-unknown"), false),
+        (call(4, "read_file", "/tmp/xcheck-replayed-a"), true),
+        (call(4, "read_file", "/tmp/xcheck-replayed-b"), true),
+        (
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "resources/read",
+                "params": {"uri": "file:///tmp/xcheck-resource"}
+            }),
+            true,
+        ),
+    ]
+}
+
+/// Allow decisions in the audit log for tool calls carrying `marker`. Entries
+/// with a `metadata.event` annotate a call already decided (for example which
+/// transport a fallback used) and are not separate decisions.
+fn allow_decisions_for(entries: &[Value], marker: &str) -> usize {
+    entries
+        .iter()
+        .filter(|e| e["verdict"] == json!("Allow"))
+        .filter(|e| e["metadata"].get("event").is_none())
+        .filter(|e| {
+            e["action"]["parameters"]["path"] == json!(marker)
+                || e["action"]["parameters"]["uri"] == json!(marker)
+        })
+        .count()
+}
+
+/// Send the corpus, then check executions against decisions per marker.
+async fn run_execution_decision_cross_check(
+    state: ProxyState,
+    executed: Arc<Mutex<Vec<String>>>,
+    audit_path: std::path::PathBuf,
+) {
+    let app = build_router(state);
+    let corpus = cross_check_corpus();
+    for (msg, _) in &corpus {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("content-type", "application/json")
+                    .header("mcp-protocol-version", "2025-11-25")
+                    .body(Body::from(msg.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = json_body(resp).await;
+    }
+    // Let any late duplicate reach the upstream before counting.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let executed = executed.lock().expect("execution log").clone();
+    let content = tokio::fs::read_to_string(&audit_path)
+        .await
+        .expect("read audit log");
+    let entries: Vec<Value> = content
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse audit entry"))
+        .collect();
+
+    for (msg, allowed) in &corpus {
+        let marker = call_marker(msg);
+        let marker = marker.as_str();
+        let runs = executed.iter().filter(|m| *m == marker).count();
+        let allows = allow_decisions_for(&entries, marker);
+        assert!(runs <= 1, "{marker} executed {runs} times: {executed:?}");
+        assert_eq!(
+            runs, allows,
+            "{marker}: {runs} execution(s) but {allows} Allow decision(s)"
+        );
+        if !allowed {
+            assert_eq!(runs, 0, "{marker} was denied but executed");
+        } else {
+            assert_eq!(allows, 1, "{marker} should have been allowed once");
+        }
+    }
+    // Nothing executed that the corpus did not send.
+    for m in &executed {
+        assert!(
+            corpus.iter().any(|(msg, _)| call_marker(msg) == *m),
+            "unexpected execution {m}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_upstream_execution_is_backed_by_exactly_one_allow_default_path() {
+    let Some((addr, executed)) = start_execution_recording_upstream(Duration::ZERO).await else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let state = build_test_state(&format!("http://{addr}/mcp"), &tmp);
+    run_execution_decision_cross_check(state, executed, tmp.path().join("audit.log")).await;
+}
+
+/// The same check with cross-transport fallback on and an upstream that acts
+/// but answers after the per-attempt timeout. Before the at-most-once fix, the
+/// allowed calls each executed twice here: once over HTTP, once more over the
+/// gRPC bridge, which points at the same upstream.
+#[tokio::test]
+async fn every_upstream_execution_is_backed_by_exactly_one_allow_cross_transport_fallback() {
+    let Some((addr, executed)) =
+        start_execution_recording_upstream(Duration::from_millis(1500)).await
+    else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let mut state = build_test_state(&format!("http://{addr}/mcp"), &tmp);
+    state.transport_config.cross_transport_fallback = true;
+    state.transport_config.fallback_timeout_secs = 1;
+    state.transport_config.upstream_priorities = vec![
+        vellaveto_types::TransportProtocol::Http,
+        vellaveto_types::TransportProtocol::Grpc,
+    ];
+    state.grpc_port = Some(addr.port());
+    state.transport_health = Some(Arc::new(
+        vellaveto_http_proxy::proxy::transport_health::TransportHealthTracker::new(5, 1, 300),
+    ));
+    run_execution_decision_cross_check(state, executed, tmp.path().join("audit.log")).await;
+}

@@ -47,6 +47,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **An execution/decision cross-check for the HTTP proxy.**
+  `every_upstream_execution_is_backed_by_exactly_one_allow_*` sends allowed, denied,
+  unknown, replayed-id and resource-read calls through the proxy to an upstream that
+  records what it actually ran, then compares that against the audit log: every
+  execution must match exactly one Allow, and no denied call may run. It runs on the
+  default path and with cross-transport fallback against a slow upstream. Shown failing
+  with either Security fix above removed. Asserting on the proxy's response could not
+  catch either bug: a duplicated call looked like one failed call, and a missing audit
+  entry changed nothing the client sees. This is Ullr-AI's "policy bypass" metric applied
+  to Vellaveto.
+
 - **`sdk-live-contract.yml`: the four SDKs against a real server.** Builds the server from
   the same commit, starts it with `examples/default.toml` and a random API key, and runs a
   live test in each SDK against shared expectations in `sdk/contract/live-cases.json`:
@@ -63,6 +74,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subsystems the default config leaves off; see `sdk/contract/README.md`.
 
 ### Security
+
+- **Cross-transport fallback could execute one tool call twice.** With
+  `transport.cross_transport_fallback` enabled (opt-in, off by default), the HTTP proxy
+  re-sent a request to the next transport whenever an attempt failed -- including a
+  response timeout after the request was fully sent, a body cut off mid-read, and an HTTP
+  5xx. In each case the upstream may already have acted. Against an upstream that acts
+  and answers late, or acts and returns 500, an allowed `tools/call` executed twice while
+  the caller saw a failure; an approval is consumed once, so an approved irreversible
+  action ran twice on one approval. The chain now falls back only when the attempt
+  provably sent nothing (connection refused, DNS/TLS failure, WebSocket connect failure,
+  stdio spawn failure). Any later failure ends the call with an unknown outcome, audited as
+  `cross_transport_outcome_unknown` and answered with "Upstream outcome unknown; the call
+  was not retried". A 5xx still trips the circuit breaker. The legacy single-transport
+  `forward_with_fallback` had the same loop -- and also re-sent after an oversized response
+  -- but its only caller passes zero retries; it now retries only on connection failure
+  too. Found by comparing Vellaveto against Ullr-AI, whose G7 guarantees at most one
+  execution per approval.
+
+- **The HTTP proxy did not audit allowed tool calls or resource reads.** An allowed
+  `tools/call` or `resources/read` over HTTP wrote no audit entry; only denials and
+  special events did. The stdio relay (FIND-R52-009), WebSocket and gRPC already recorded
+  allowed calls, and `docs/BOUNDARY_INVENTORY.md` marked HTTP as audited. Both are now
+  recorded before forwarding, with the approval id when one was presented, and fail closed
+  under `audit.strict_mode` like the deny paths. Found by the new execution/decision
+  cross-check (see Added), not by inspection.
 
 - **No Python framework integration had ever received a policy decision from a real
   server.** The server's `EvaluationContext` is `deny_unknown_fields` and keeps only

@@ -179,6 +179,16 @@ Both report `DecisionOrigin::MemoryPoisoning`, so the audit **event name** is
 the only thing that distinguishes them: `memory_poisoning_detected` for the
 former, `memory_query_poisoning_detected` for the latter.
 
+**HTTP's audit row was overstated until the execution cross-check.** It read Y
+because HTTP audited denials and special events, but an allowed `tools/call` or
+`resources/read` wrote no audit entry at all, while stdio (FIND-R52-009),
+WebSocket and gRPC recorded theirs. Both are now audited before forwarding.
+`every_upstream_execution_is_backed_by_exactly_one_allow_*` in
+`vellaveto-http-proxy/tests/proxy_integration.rs` compares what the upstream
+executed against the audit log, which is how the gap was found; a test of the
+response alone could not see it. The other transports have no such
+cross-check yet.
+
 **The last four rows are gated and ship off.** Jailbreak, token leakage, MINJA
 query scan and denial-of-wallet run on all four transports and always write an
 audit entry, but they deny only when the matching `[governance] block_on_*`

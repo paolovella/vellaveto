@@ -2261,6 +2261,40 @@ pub async fn handle_mcp_post(
                     // tool context even when upstream omits result._meta.tool.
                     track_pending_tool_call(&state.sessions, &session_id, &id, &tool_name);
 
+                    // SECURITY: record the allowed call before forwarding it, as the
+                    // stdio relay (FIND-R52-009), WebSocket and gRPC already do. This
+                    // path wrote no audit entry for an allowed tools/call, so the HTTP
+                    // proxy's audit trail held its denials but not what it let through
+                    // -- found by comparing upstream executions against audit decisions.
+                    let mut allow_details = json!({
+                        "source": "http_proxy",
+                        "transport": "http",
+                        "tool": tool_name,
+                    });
+                    if let Some(ref approval_id) = matched_approval_id {
+                        allow_details["approval_id"] = json!(approval_id);
+                    }
+                    if let Err(e) = state
+                        .audit
+                        .log_entry_with_acis(
+                            &action,
+                            &Verdict::Allow,
+                            build_audit_context_with_chain(
+                                &session_id,
+                                allow_details,
+                                &oauth_claims,
+                                &full_call_chain,
+                            ),
+                            acis_envelope.clone(),
+                        )
+                        .await
+                    {
+                        tracing::warn!("Failed to audit allowed tool call: {}", e);
+                        if let Some(deny) = audit_strict_deny(&state, msg.get("id"), &session_id) {
+                            return deny;
+                        }
+                    }
+
                     // Phase 29: Cross-transport smart fallback path.
                     // When enabled and transport_health is available, try
                     // each transport in priority order before giving up.
@@ -2606,7 +2640,19 @@ pub async fn handle_mcp_post(
                                         return attach_trace_header(response, trace);
                                     }
                                     Err(e) => {
-                                        // All transports failed — fail-closed.
+                                        // All transports failed, or one failed after the
+                                        // request may have reached the upstream -- fail-closed.
+                                        // The second case is reported separately: the call may
+                                        // have executed, so it needs reconciling, not a retry.
+                                        let outcome_unknown = matches!(
+                                            e,
+                                            super::smart_fallback::SmartFallbackError::OutcomeUnknown { .. }
+                                        );
+                                        let fallback_event = if outcome_unknown {
+                                            "cross_transport_outcome_unknown"
+                                        } else {
+                                            "cross_transport_fallback_failed"
+                                        };
                                         if let Some(ref gw) = state.gateway {
                                             if let Some(ref decision) = gateway_decision {
                                                 gw.record_failure(&decision.backend_id);
@@ -2618,12 +2664,16 @@ pub async fn handle_mcp_post(
                                             e,
                                         );
                                         let fallback_fail_verdict = Verdict::Deny {
-                                            reason: format!("all transports failed: {e}"),
+                                            reason: if outcome_unknown {
+                                                format!("upstream outcome unknown: {e}")
+                                            } else {
+                                                format!("all transports failed: {e}")
+                                            },
                                         };
                                         let fallback_fail_security_context =
                                             transport_failure_security_context(
                                                 &action,
-                                                "cross_transport_fallback_failed",
+                                                fallback_event,
                                             );
                                         let envelope =
                                             build_secondary_acis_envelope_with_security_context(
@@ -2642,7 +2692,7 @@ pub async fn handle_mcp_post(
                                                 &action,
                                                 &fallback_fail_verdict,
                                                 json!({
-                                                    "event": "cross_transport_fallback_failed",
+                                                    "event": fallback_event,
                                                     "tool": tool_name,
                                                 }),
                                                 envelope,
@@ -2655,7 +2705,11 @@ pub async fn handle_mcp_post(
                                             make_jsonrpc_error(
                                                 msg.get("id"),
                                                 -32000,
-                                                "Upstream unavailable",
+                                                if outcome_unknown {
+                                                    "Upstream outcome unknown; the call was not retried"
+                                                } else {
+                                                    "Upstream unavailable"
+                                                },
                                             ),
                                             &session_id,
                                         );
@@ -3495,6 +3549,32 @@ pub async fn handle_mcp_post(
                             (StatusCode::OK, Json(response)).into_response(),
                             &session_id,
                         );
+                    }
+
+                    // SECURITY: record the allowed read before forwarding it, as the
+                    // stdio relay, WebSocket and gRPC do; see the tools/call branch.
+                    let mut allow_details = json!({
+                        "source": "http_proxy",
+                        "transport": "http",
+                        "uri": uri,
+                    });
+                    if let Some(ref approval_id) = matched_approval_id {
+                        allow_details["approval_id"] = json!(approval_id);
+                    }
+                    if let Err(e) = state
+                        .audit
+                        .log_entry_with_acis(
+                            &action,
+                            &Verdict::Allow,
+                            build_audit_context(&session_id, allow_details, &oauth_claims),
+                            acis_envelope.clone(),
+                        )
+                        .await
+                    {
+                        tracing::warn!("Failed to audit allowed resource read: {}", e);
+                        if let Some(deny) = audit_strict_deny(&state, msg.get("id"), &session_id) {
+                            return deny;
+                        }
                     }
 
                     // Canonicalize if configured (KL2 TOCTOU fix)

@@ -489,6 +489,40 @@ Failing tool causes downstream failures
 - Circuit breaker pattern
 - Request timeout enforcement
 
+### Duplicate Execution
+
+**Threat:** One allowed or approved call executes more than once. An approval is
+consumed once, but if the proxy re-sends the call after the upstream acted, the
+effect -- a refund, a deletion, a deployment -- happens twice on one decision.
+A slow or failing upstream is enough to trigger it; no attacker is needed.
+
+**Vellaveto Defense:**
+- The proxy forwards each call at most once. Cross-transport fallback moves to
+  another transport only when the failed attempt provably sent nothing
+  (connection refused, DNS/TLS failure, spawn failure). After a send, a timeout
+  or 5xx ends the call with an unknown outcome, audited as
+  `cross_transport_outcome_unknown`, and it is never re-sent.
+- Every allowed `tools/call` and `resources/read` is audited before it is
+  forwarded, on every transport, so each execution can be matched to a decision.
+
+**Evidence:** integration-tested on the HTTP transport.
+`every_upstream_execution_is_backed_by_exactly_one_allow_*` in
+`vellaveto-http-proxy/tests/proxy_integration.rs` sends allowed, denied and
+unknown calls through the proxy and checks the upstream's own record of what
+ran against the audit log: every execution must match exactly one Allow, and
+no denied call may run. It runs on the default path and with fallback enabled
+against an upstream that acts and answers late. The `at_most_once_tests`
+modules in `smart_fallback.rs` and `fallback.rs` cover each failure mode.
+
+**Not covered:** the upstream itself. At-most-once holds only up to the proxy:
+a client that retries after an unknown outcome, or an upstream that applies a
+call twice, is outside what the proxy can prevent. Idempotency keys passed to
+the upstream are not implemented. The cross-check covers the HTTP transport
+only.
+
+*Found by comparing Vellaveto against Ullr-AI, whose guarantee G7 is that each
+approval produces at most one effective execution.*
+
 ---
 
 ### A2A Protocol Attacks

@@ -12,6 +12,18 @@
 //! Tries each transport in priority order, recording results in a
 //! `FallbackNegotiationHistory` for audit purposes. Uses `TransportHealthTracker`
 //! to skip transports whose circuits are open.
+//!
+//! # At most once
+//!
+//! The chain moves to the next transport only when the failed attempt provably
+//! never reached the upstream: the URL was refused before sending, the
+//! connection could not be established, or the stdio process could not be
+//! spawned. Any failure after the request left -- a response timeout, a read
+//! error, an HTTP 5xx -- may mean the upstream already acted, so the chain stops
+//! with [`SmartFallbackError::OutcomeUnknown`] instead of sending the same call
+//! again. It used to fall back on every failure, so a `tools/call` whose upstream
+//! acted but answered late, or answered 500, executed once per transport tried:
+//! an approved irreversible action ran twice on one approval.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -57,6 +69,9 @@ pub enum SmartFallbackError {
     TotalTimeoutExceeded { history: FallbackNegotiationHistory },
     /// No targets provided.
     NoTargets,
+    /// An attempt failed after the request may have reached the upstream, so
+    /// it was not sent again. The call may or may not have executed.
+    OutcomeUnknown { history: FallbackNegotiationHistory },
 }
 
 impl std::fmt::Display for SmartFallbackError {
@@ -73,11 +88,60 @@ impl std::fmt::Display for SmartFallbackError {
                 )
             }
             Self::NoTargets => write!(f, "no transport targets provided"),
+            Self::OutcomeUnknown { history } => write!(
+                f,
+                "outcome unknown after {} attempt(s): the request may have reached \
+                 the upstream and was not retried",
+                history.attempts.len()
+            ),
         }
     }
 }
 
 impl std::error::Error for SmartFallbackError {}
+
+/// Whether a failed attempt could have reached the upstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttemptOutcome {
+    /// Nothing was sent; trying another transport cannot duplicate the call.
+    NotSent,
+    /// The request may have been delivered, so the upstream may have acted.
+    MaybeExecuted,
+}
+
+/// A failed dispatch, with whether the request could have been delivered.
+#[derive(Debug)]
+pub(crate) struct DispatchError {
+    pub(crate) outcome: AttemptOutcome,
+    pub(crate) message: String,
+}
+
+impl DispatchError {
+    fn not_sent(message: impl Into<String>) -> Self {
+        Self {
+            outcome: AttemptOutcome::NotSent,
+            message: message.into(),
+        }
+    }
+
+    fn maybe_executed(message: impl Into<String>) -> Self {
+        Self {
+            outcome: AttemptOutcome::MaybeExecuted,
+            message: message.into(),
+        }
+    }
+}
+
+/// Classify a `reqwest` send error. Only a failure to connect -- DNS, refused,
+/// TLS handshake -- or to build the request proves nothing was delivered; a
+/// timeout or I/O error after connecting may have delivered it.
+pub(crate) fn classify_reqwest_send_error(e: &reqwest::Error) -> AttemptOutcome {
+    if e.is_connect() || e.is_builder() {
+        AttemptOutcome::NotSent
+    } else {
+        AttemptOutcome::MaybeExecuted
+    }
+}
 
 /// Smart fallback chain orchestrator.
 ///
@@ -215,7 +279,7 @@ impl<'a> SmartFallbackChain<'a> {
                         self.dispatch_stdio(cmd, resolved, body.clone(), attempt_timeout)
                             .await
                     } else {
-                        Err("stdio command not configured".to_string())
+                        Err(DispatchError::not_sent("stdio command not configured"))
                     }
                 }
             };
@@ -230,6 +294,9 @@ impl<'a> SmartFallbackChain<'a> {
                     // the circuit breaker can open and trigger fallback to the next
                     // transport. A backend returning 500s must not keep the circuit
                     // closed.
+                    // A 5xx still trips the circuit breaker, but the upstream
+                    // received the call and may have acted on it, so the same
+                    // call is not sent to another transport.
                     if status >= 500 {
                         self.health_tracker
                             .record_failure(&target.upstream_id, target.protocol);
@@ -250,7 +317,14 @@ impl<'a> SmartFallbackChain<'a> {
                             error: Some(format!("server error: HTTP {status}")),
                         });
 
-                        continue;
+                        return Err(SmartFallbackError::OutcomeUnknown {
+                            history: FallbackNegotiationHistory {
+                                attempts,
+                                successful_transport: None,
+                                total_duration_ms: u64::try_from(chain_start.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                            },
+                        });
                     }
 
                     self.health_tracker
@@ -304,8 +378,19 @@ impl<'a> SmartFallbackChain<'a> {
                         endpoint_url: target.url.clone(),
                         succeeded: false,
                         duration_ms,
-                        error: Some(error),
+                        error: Some(error.message),
                     });
+
+                    if error.outcome == AttemptOutcome::MaybeExecuted {
+                        return Err(SmartFallbackError::OutcomeUnknown {
+                            history: FallbackNegotiationHistory {
+                                attempts,
+                                successful_transport: None,
+                                total_duration_ms: u64::try_from(chain_start.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                            },
+                        });
+                    }
                 }
             }
         }
@@ -330,10 +415,10 @@ impl<'a> SmartFallbackChain<'a> {
         body: bytes::Bytes,
         headers: &reqwest::header::HeaderMap,
         timeout: Duration,
-    ) -> Result<(bytes::Bytes, u16), String> {
+    ) -> Result<(bytes::Bytes, u16), DispatchError> {
         // SECURITY (R240-PROXY-1): Enforce HTTPS for non-local upstream URLs.
         // Parity with fallback.rs — the R239 fix only covered the legacy path.
-        super::validate_upstream_url_scheme(url)?;
+        super::validate_upstream_url_scheme(url).map_err(DispatchError::not_sent)?;
 
         let mut request = self.client.post(url).timeout(timeout);
 
@@ -349,11 +434,10 @@ impl<'a> SmartFallbackChain<'a> {
             }
         }
 
-        let mut resp = request
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| format!("HTTP request error: {e}"))?;
+        let mut resp = request.body(body).send().await.map_err(|e| DispatchError {
+            outcome: classify_reqwest_send_error(&e),
+            message: format!("HTTP request error: {e}"),
+        })?;
 
         let status = resp.status().as_u16();
 
@@ -361,9 +445,9 @@ impl<'a> SmartFallbackChain<'a> {
         // SECURITY (R240-P3-PROXY-2): Compare in u64 space to avoid truncation on 32-bit.
         if let Some(len) = resp.content_length() {
             if len > MAX_RESPONSE_BODY_BYTES as u64 {
-                return Err(format!(
+                return Err(DispatchError::maybe_executed(format!(
                     "response body too large: {len} bytes (max {MAX_RESPONSE_BODY_BYTES})"
-                ));
+                )));
             }
         }
 
@@ -377,12 +461,12 @@ impl<'a> SmartFallbackChain<'a> {
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| format!("HTTP response body error: {e}"))?
+            .map_err(|e| DispatchError::maybe_executed(format!("HTTP response body error: {e}")))?
         {
             if response_body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
-                return Err(format!(
+                return Err(DispatchError::maybe_executed(format!(
                     "response body too large: >{MAX_RESPONSE_BODY_BYTES} bytes (max {MAX_RESPONSE_BODY_BYTES})"
-                ));
+                )));
             }
             response_body.extend_from_slice(&chunk);
         }
@@ -399,34 +483,48 @@ impl<'a> SmartFallbackChain<'a> {
         url: &str,
         body: bytes::Bytes,
         timeout: Duration,
-    ) -> Result<(bytes::Bytes, u16), String> {
+    ) -> Result<(bytes::Bytes, u16), DispatchError> {
         // SECURITY (R240-PROXY-1): Enforce HTTPS/WSS for non-local upstream URLs.
-        super::validate_upstream_url_scheme(url)?;
+        super::validate_upstream_url_scheme(url).map_err(DispatchError::not_sent)?;
 
+        use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
-        let result = tokio::time::timeout(timeout, async {
-            // SECURITY (FIND-R41-011): Configure max message/frame size to prevent
-            // a malicious upstream from sending unbounded WebSocket frames (OOM).
-            let mut ws_config =
-                tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-            ws_config.max_message_size = Some(MAX_RESPONSE_BODY_BYTES);
-            ws_config.max_frame_size = Some(MAX_RESPONSE_BODY_BYTES);
-            let (mut ws, _) =
-                tokio_tungstenite::connect_async_with_config(url, Some(ws_config), false)
-                    .await
-                    .map_err(|e| format!("WebSocket connect error: {e}"))?;
+        // SECURITY (FIND-R43-026): Reject invalid UTF-8 instead of silently
+        // replacing bytes with U+FFFD, which would mutate the request body.
+        // Checked before connecting, so nothing is sent.
+        let body_text = String::from_utf8(body.to_vec())
+            .map_err(|_| DispatchError::not_sent("WebSocket body contains invalid UTF-8"))?;
 
-            use futures_util::SinkExt;
-            // SECURITY (FIND-R43-026): Reject invalid UTF-8 instead of silently
-            // replacing bytes with U+FFFD, which would mutate the request body.
-            let body_text = String::from_utf8(body.to_vec())
-                .map_err(|_| "WebSocket body contains invalid UTF-8".to_string())?;
+        // Connect and exchange are timed separately: a timeout while connecting
+        // sent nothing, while one after the send may follow an executed call.
+        let start = Instant::now();
+        // SECURITY (FIND-R41-011): Configure max message/frame size to prevent
+        // a malicious upstream from sending unbounded WebSocket frames (OOM).
+        let mut ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+        ws_config.max_message_size = Some(MAX_RESPONSE_BODY_BYTES);
+        ws_config.max_frame_size = Some(MAX_RESPONSE_BODY_BYTES);
+        let mut ws = match tokio::time::timeout(
+            timeout,
+            tokio_tungstenite::connect_async_with_config(url, Some(ws_config), false),
+        )
+        .await
+        {
+            Ok(Ok((ws, _))) => ws,
+            Ok(Err(e)) => {
+                return Err(DispatchError::not_sent(format!(
+                    "WebSocket connect error: {e}"
+                )))
+            }
+            Err(_) => return Err(DispatchError::not_sent("WebSocket connect timeout")),
+        };
+
+        let remaining = timeout.saturating_sub(start.elapsed());
+        let exchange = tokio::time::timeout(remaining, async {
             ws.send(Message::Text(body_text.into()))
                 .await
                 .map_err(|e| format!("WebSocket send error: {e}"))?;
 
-            use futures_util::StreamExt;
             let response = ws
                 .next()
                 .await
@@ -468,9 +566,10 @@ impl<'a> SmartFallbackChain<'a> {
         })
         .await;
 
-        match result {
-            Ok(inner) => inner,
-            Err(_) => Err("WebSocket timeout".to_string()),
+        // Every failure from here on happened after the send was attempted.
+        match exchange {
+            Ok(inner) => inner.map_err(DispatchError::maybe_executed),
+            Err(_) => Err(DispatchError::maybe_executed("WebSocket timeout")),
         }
     }
 
@@ -491,8 +590,7 @@ impl<'a> SmartFallbackChain<'a> {
         resolved_command: &Path,
         body: bytes::Bytes,
         timeout: Duration,
-    ) -> Result<(bytes::Bytes, u16), String> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    ) -> Result<(bytes::Bytes, u16), DispatchError> {
         use tokio::process::Command;
 
         // SECURITY (FIND-R41-002): Execute command directly, not via sh -c.
@@ -500,7 +598,7 @@ impl<'a> SmartFallbackChain<'a> {
         // secrets (API keys, tokens, credentials) to the subprocess.
         // SECURITY (FIND-R43-008): kill_on_drop ensures the child is killed if
         // the async task is cancelled, preventing orphaned subprocesses.
-        let mut child = Command::new(resolved_command)
+        let child = Command::new(resolved_command)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("HOME", "/tmp")
@@ -510,7 +608,22 @@ impl<'a> SmartFallbackChain<'a> {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .map_err(|e| format!("stdio spawn error: {e}"))?;
+            .map_err(|e| DispatchError::not_sent(format!("stdio spawn error: {e}")))?;
+
+        // From here on the process is running and may act on the request, so
+        // every failure is reported as one that may have executed.
+        self.stdio_exchange(child, body, timeout)
+            .await
+            .map_err(DispatchError::maybe_executed)
+    }
+
+    async fn stdio_exchange(
+        &self,
+        mut child: tokio::process::Child,
+        body: bytes::Bytes,
+        timeout: Duration,
+    ) -> Result<(bytes::Bytes, u16), String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         // Write to stdin and drop it to signal EOF.
         if let Some(mut stdin) = child.stdin.take() {
@@ -880,5 +993,213 @@ mod tests {
             }
             Err(e) => panic!("expected success, got: {e}"),
         }
+    }
+}
+
+/// At-most-once: a call that may have reached the upstream is never sent again.
+#[cfg(test)]
+pub(crate) mod at_most_once_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Upstream {
+        /// Acts, then answers after `delay`.
+        Slow(Duration),
+        /// Acts, then answers 500.
+        ServerError,
+        /// Acts, then promises a 100-byte body and closes after 10 bytes.
+        CutMidBody,
+        /// Acts and answers 200 at once.
+        Ok,
+    }
+
+    /// An upstream that counts every `tools/call` it receives -- the side
+    /// effect -- before answering as `mode` says.
+    pub(crate) async fn counting_upstream(mode: Upstream) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let c = c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if String::from_utf8_lossy(&buf[..n]).contains("tools/call") {
+                        c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+                    let resp = match mode {
+                        Upstream::Slow(d) => {
+                            tokio::time::sleep(d).await;
+                            format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len())
+                        }
+                        Upstream::ServerError => format!("HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()),
+                        Upstream::CutMidBody => "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{\"jsonrpc\"".to_string(),
+                        Upstream::Ok => format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()),
+                    };
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}/mcp"), count)
+    }
+
+    /// A localhost URL nothing listens on: connecting is refused.
+    pub(crate) async fn refused_url() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        format!("http://{addr}/mcp")
+    }
+
+    pub(crate) const CALL: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"issue_refund","arguments":{"amount":"250.00"}}}"#;
+
+    fn target(protocol: TransportProtocol, url: &str) -> TransportTarget {
+        TransportTarget {
+            protocol,
+            url: url.to_string(),
+            upstream_id: "u".to_string(),
+        }
+    }
+
+    async fn run_chain(
+        targets: &[TransportTarget],
+    ) -> Result<SmartFallbackResult, SmartFallbackError> {
+        let client = reqwest::Client::new();
+        let tracker = TransportHealthTracker::new(5, 1, 300);
+        let chain = SmartFallbackChain::new(
+            &client,
+            &tracker,
+            Duration::from_millis(300),
+            Duration::from_secs(5),
+        );
+        chain
+            .execute(
+                targets,
+                bytes::Bytes::from_static(CALL),
+                &reqwest::header::HeaderMap::new(),
+            )
+            .await
+    }
+
+    /// Two transports pointing at the same upstream, as cross-transport fallback
+    /// does for one backend. Returns the result and how many times the call ran.
+    async fn same_upstream_twice(
+        mode: Upstream,
+    ) -> (Result<SmartFallbackResult, SmartFallbackError>, usize) {
+        let (url, count) = counting_upstream(mode).await;
+        let r = run_chain(&[
+            target(TransportProtocol::Http, &url),
+            target(TransportProtocol::Grpc, &url),
+        ])
+        .await;
+        // Let any late duplicate land before counting.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        (r, count.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn test_execute_slow_upstream_runs_the_call_once_and_reports_outcome_unknown() {
+        let (r, n) = same_upstream_twice(Upstream::Slow(Duration::from_millis(600))).await;
+        assert_eq!(n, 1, "the call executed {n} times");
+        assert!(
+            matches!(r, Err(SmartFallbackError::OutcomeUnknown { ref history }) if history.attempts.len() == 1),
+            "got {r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_server_error_after_acting_runs_the_call_once() {
+        let (r, n) = same_upstream_twice(Upstream::ServerError).await;
+        assert_eq!(n, 1, "the call executed {n} times");
+        assert!(
+            matches!(r, Err(SmartFallbackError::OutcomeUnknown { .. })),
+            "got {r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_response_cut_mid_body_runs_the_call_once() {
+        let (r, n) = same_upstream_twice(Upstream::CutMidBody).await;
+        assert_eq!(n, 1, "the call executed {n} times");
+        assert!(
+            matches!(r, Err(SmartFallbackError::OutcomeUnknown { .. })),
+            "got {r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_server_error_still_trips_the_circuit_breaker() {
+        let (url, _) = counting_upstream(Upstream::ServerError).await;
+        let client = reqwest::Client::new();
+        let tracker = TransportHealthTracker::new(1, 1, 300);
+        let chain = SmartFallbackChain::new(
+            &client,
+            &tracker,
+            Duration::from_millis(300),
+            Duration::from_secs(5),
+        );
+        let _ = chain
+            .execute(
+                &[target(TransportProtocol::Http, &url)],
+                bytes::Bytes::from_static(CALL),
+                &reqwest::header::HeaderMap::new(),
+            )
+            .await;
+        assert!(
+            tracker.can_use("u", TransportProtocol::Http).is_err(),
+            "a 5xx must still open the circuit"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_falls_back_when_the_first_transport_refuses_the_connection() {
+        let refused = refused_url().await;
+        let (url, count) = counting_upstream(Upstream::Ok).await;
+        let r = run_chain(&[
+            target(TransportProtocol::Http, &refused),
+            target(TransportProtocol::Grpc, &url),
+        ])
+        .await;
+        let r = r.expect("a refused connection sent nothing, so fallback must proceed");
+        assert_eq!(r.transport_used, TransportProtocol::Grpc);
+        assert_eq!(r.history.attempts.len(), 2);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_execute_websocket_connect_failure_falls_back() {
+        let refused = refused_url().await.replace("http://", "ws://");
+        let (url, count) = counting_upstream(Upstream::Ok).await;
+        let r = run_chain(&[
+            target(TransportProtocol::WebSocket, &refused),
+            target(TransportProtocol::Http, &url),
+        ])
+        .await
+        .expect("a refused WebSocket connect sent nothing");
+        assert_eq!(r.transport_used, TransportProtocol::Http);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_outcome_unknown_display_says_it_was_not_retried() {
+        let e = SmartFallbackError::OutcomeUnknown {
+            history: FallbackNegotiationHistory {
+                attempts: vec![],
+                successful_transport: None,
+                total_duration_ms: 0,
+            },
+        };
+        assert!(e.to_string().contains("not retried"), "{e}");
     }
 }

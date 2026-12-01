@@ -58,7 +58,14 @@ pub struct FallbackResult {
 
 use super::{FORWARDED_HEADERS, MAX_RESPONSE_BODY_BYTES};
 
-/// Forward a request to the upstream with timeout-based retry.
+/// Forward a request to the upstream, retrying only when nothing was sent.
+///
+/// A retry happens only after a failure to connect (DNS, refused, TLS
+/// handshake), which proves the upstream never received the request. A timeout
+/// or error after connecting, or an oversized response, may follow a request
+/// the upstream already acted on, so it ends the call instead: re-sending a
+/// `tools/call` there would execute it twice. This used to retry on every
+/// error.
 ///
 /// This is the foundational fallback function. Currently only supports HTTP
 /// transport. Cross-transport fallback (trying gRPC, then WebSocket, then
@@ -117,10 +124,14 @@ pub async fn forward_with_fallback(
                 // SECURITY (R240-P3-PROXY-3): Compare in u64 space to avoid truncation on 32-bit.
                 if let Some(len) = resp.content_length() {
                     if len > MAX_RESPONSE_BODY_BYTES as u64 {
-                        last_error = format!(
-                            "response body too large: {len} bytes (max {MAX_RESPONSE_BODY_BYTES})"
-                        );
-                        continue;
+                        // The upstream answered, so it received the call; re-sending
+                        // could execute it again.
+                        return Err(FallbackError::AllFailed {
+                            attempts: attempt + 1,
+                            last_error: format!(
+                                "response body too large: {len} bytes (max {MAX_RESPONSE_BODY_BYTES})"
+                            ),
+                        });
                     }
                 }
 
@@ -173,6 +184,14 @@ pub async fn forward_with_fallback(
             }
             Err(e) => {
                 last_error = format!("request error: {e}");
+                if super::smart_fallback::classify_reqwest_send_error(&e)
+                    == super::smart_fallback::AttemptOutcome::MaybeExecuted
+                {
+                    return Err(FallbackError::AllFailed {
+                        attempts: attempt + 1,
+                        last_error,
+                    });
+                }
             }
         }
     }
@@ -401,5 +420,53 @@ mod tests {
                 "HTTPS URLs should be allowed, got: {last_error}"
             );
         }
+    }
+}
+
+/// At-most-once for the legacy single-transport path.
+#[cfg(test)]
+mod at_most_once_tests {
+    use super::super::smart_fallback::at_most_once_tests::{
+        counting_upstream, refused_url, Upstream, CALL,
+    };
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_forward_with_fallback_does_not_resend_after_a_response_timeout() {
+        let (url, count) = counting_upstream(Upstream::Slow(Duration::from_millis(600))).await;
+        let r = forward_with_fallback(
+            &reqwest::Client::new(),
+            &url,
+            bytes::Bytes::from_static(CALL),
+            &reqwest::header::HeaderMap::new(),
+            3,
+            Duration::from_millis(200),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(
+            matches!(r, Err(FallbackError::AllFailed { attempts: 1, .. })),
+            "got {r:?}"
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_forward_with_fallback_retries_a_refused_connection() {
+        let r = forward_with_fallback(
+            &reqwest::Client::new(),
+            &refused_url().await,
+            bytes::Bytes::from_static(CALL),
+            &reqwest::header::HeaderMap::new(),
+            2,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(
+            matches!(r, Err(FallbackError::AllFailed { attempts: 3, .. })),
+            "got {r:?}"
+        );
     }
 }
