@@ -341,42 +341,15 @@ async fn cmd_serve(
         .unwrap_or(std::path::Path::new("."));
     let audit_path = config_dir.join("audit.log");
 
-    // Load or generate Ed25519 signing key for audit checkpoints.
-    // VELLAVETO_SIGNING_KEY: hex-encoded 32-byte Ed25519 seed.
-    // If unset, a key is auto-generated (logged public key for verification).
-    let signing_key = match std::env::var("VELLAVETO_SIGNING_KEY") {
-        Ok(hex_key) if !hex_key.is_empty() => {
-            let bytes = hex::decode(&hex_key)
-                .map_err(|e| anyhow::anyhow!("Invalid VELLAVETO_SIGNING_KEY hex: {e}"))?;
-            if bytes.len() != 32 {
-                anyhow::bail!(
-                    "VELLAVETO_SIGNING_KEY must be exactly 32 bytes (64 hex chars), got {}",
-                    bytes.len()
-                );
-            }
-            let mut key_bytes = [0u8; 32];
-            key_bytes.copy_from_slice(&bytes);
-            tracing::info!("Loaded Ed25519 signing key from VELLAVETO_SIGNING_KEY");
-            AuditLogger::signing_key_from_bytes(&key_bytes)
-        }
-        _ => {
-            let key = AuditLogger::generate_signing_key();
-            let vk = hex::encode(
-                ed25519_dalek::SigningKey::from_bytes(&key.to_bytes())
-                    .verifying_key()
-                    .as_bytes(),
-            );
-            tracing::warn!("SECURITY: VELLAVETO_SIGNING_KEY not set — using ephemeral signing key. Audit checkpoints cannot be verified across restarts. Set VELLAVETO_SIGNING_KEY for persistent tamper detection.");
-            tracing::info!("Auto-generated Ed25519 signing key (verifying key: {})", vk);
-            key
-        }
-    };
-
-    // Optional trusted verifying key for checkpoint verification.
-    // VELLAVETO_TRUSTED_KEY: hex-encoded 32-byte Ed25519 public key.
-    // When set, verify_checkpoints() rejects checkpoints signed by any other key,
-    // preventing an attacker with file write access from forging checkpoints.
-    let mut audit_logger = AuditLogger::new(audit_path.clone()).with_signing_key(signing_key);
+    // Checkpoint signing key: VELLAVETO_SIGNING_KEY, else a persistent 0600 key
+    // file beside the audit log, else (directory not writable) an ephemeral key
+    // with a warning. VELLAVETO_TRUSTED_KEY, if set, pins the verifying key.
+    // Shared with the proxies and the shield: vellaveto_audit::signing_key.
+    let mut audit_logger = vellaveto_audit::configure_checkpoint_signing(
+        AuditLogger::new(audit_path.clone()),
+        &audit_path,
+    )
+    .map_err(|e| anyhow::anyhow!("audit checkpoint key: {e}"))?;
 
     // Wire custom PII patterns from config into audit logger
     if !policy_config.audit.custom_pii_patterns.is_empty() {
@@ -436,22 +409,6 @@ async fn cmd_serve(
                 "Invalid VELLAVETO_LOG_MAX_SIZE '{}', using default (100 MB)",
                 max_size_str
             );
-        }
-    }
-
-    if let Ok(trusted_key) = std::env::var("VELLAVETO_TRUSTED_KEY") {
-        if !trusted_key.is_empty() {
-            // Validate the key format early
-            let key_bytes = hex::decode(&trusted_key)
-                .map_err(|e| anyhow::anyhow!("Invalid VELLAVETO_TRUSTED_KEY hex: {e}"))?;
-            if key_bytes.len() != 32 {
-                anyhow::bail!(
-                    "VELLAVETO_TRUSTED_KEY must be exactly 32 bytes (64 hex chars), got {}",
-                    key_bytes.len()
-                );
-            }
-            tracing::info!("Checkpoint trust anchor pinned to key: {}", trusted_key);
-            audit_logger = audit_logger.with_trusted_key(trusted_key);
         }
     }
 
@@ -1454,30 +1411,12 @@ async fn cmd_serve(
 
     // Spawn periodic audit checkpoint task.
     // Creates a signed Ed25519 checkpoint every VELLAVETO_CHECKPOINT_INTERVAL seconds (default: 300).
-    let checkpoint_interval: u64 = std::env::var("VELLAVETO_CHECKPOINT_INTERVAL")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(300);
-
+    let checkpoint_interval = vellaveto_audit::checkpoint_interval_from_env();
     if checkpoint_interval > 0 {
-        let checkpoint_audit = state.audit.clone();
-        tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(std::time::Duration::from_secs(checkpoint_interval));
-            // Skip the first immediate tick — no point checkpointing an empty/just-loaded log
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                match checkpoint_audit.create_checkpoint().await {
-                    Ok(cp) => tracing::info!(
-                        "Audit checkpoint created: {} ({} entries)",
-                        cp.id,
-                        cp.entry_count
-                    ),
-                    Err(e) => tracing::warn!("Failed to create audit checkpoint: {}", e),
-                }
-            }
-        });
+        vellaveto_audit::spawn_periodic_checkpoints(
+            state.audit.clone(),
+            std::time::Duration::from_secs(checkpoint_interval),
+        );
         tracing::info!(
             "Audit checkpoint task enabled (every {}s)",
             checkpoint_interval

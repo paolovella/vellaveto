@@ -247,13 +247,35 @@ async fn main() -> Result<()> {
     } else {
         std::path::Path::new("./proxy-audit.log").to_path_buf()
     };
-    let audit = Arc::new(AuditLogger::new(audit_path.clone()));
+    // Checkpoint signing key (VELLAVETO_SIGNING_KEY, else a persistent 0600 key
+    // file beside the audit log). Without one this binary could not write a
+    // checkpoint, so truncation of its log was undetectable.
+    let audit = Arc::new(
+        vellaveto_audit::configure_checkpoint_signing(
+            AuditLogger::new(audit_path.clone()),
+            &audit_path,
+        )
+        .map_err(|e| anyhow::anyhow!("audit checkpoint key: {e}"))?,
+    );
+    let checkpoint_audit = audit.clone();
 
     // SECURITY (R230-PROXY-1): Fail-closed — refuse to start with broken audit chain.
     audit.initialize_chain().await.context(
         "Failed to initialize audit chain — refusing to start with potentially tampered audit log",
     )?;
     tracing::info!("Audit log: {}", audit_path.display());
+
+    let checkpoint_interval = vellaveto_audit::checkpoint_interval_from_env();
+    if checkpoint_interval > 0 {
+        vellaveto_audit::spawn_periodic_checkpoints(
+            checkpoint_audit.clone(),
+            std::time::Duration::from_secs(checkpoint_interval),
+        );
+    } else {
+        tracing::warn!(
+            "SECURITY: VELLAVETO_CHECKPOINT_INTERVAL is 0 — periodic audit checkpoints disabled"
+        );
+    }
 
     // Verify child binary integrity before spawn (supply chain protection)
     let (child_cmd, child_args) = cli
@@ -824,6 +846,20 @@ async fn main() -> Result<()> {
     // Clean up child process — kill and then reap to prevent zombies
     let _ = child.kill().await;
     let _ = child.wait().await;
+
+    // Final checkpoint, so entries since the last periodic one are covered too.
+    // One process serves one session here, so this is usually the only one.
+    if let Err(e) = checkpoint_audit.sync().await {
+        tracing::error!("Failed to flush audit log on shutdown: {}", e);
+    }
+    match checkpoint_audit.create_checkpoint().await {
+        Ok(cp) => tracing::info!(
+            "Shutdown checkpoint created: {} ({} entries)",
+            cp.id,
+            cp.entry_count
+        ),
+        Err(e) => tracing::warn!("Failed to create shutdown audit checkpoint: {}", e),
+    }
 
     match proxy_result {
         Ok(()) => {

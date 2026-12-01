@@ -101,7 +101,16 @@ async fn main() -> Result<()> {
         .parent()
         .unwrap_or(std::path::Path::new("."));
     let audit_path = config_dir.join("shield-audit.log");
-    let audit = Arc::new(AuditLogger::new(audit_path.clone()));
+    // Checkpoint signing key (VELLAVETO_SIGNING_KEY, else a persistent 0600 key
+    // file beside the audit log), so this log's checkpoints can detect truncation.
+    let audit = Arc::new(
+        vellaveto_audit::configure_checkpoint_signing(
+            AuditLogger::new(audit_path.clone()),
+            &audit_path,
+        )
+        .map_err(|e| anyhow::anyhow!("audit checkpoint key: {e}"))?,
+    );
+    let checkpoint_audit = audit.clone();
 
     // SECURITY: Fail-closed — refuse to start with broken audit chain.
     audit
@@ -109,6 +118,18 @@ async fn main() -> Result<()> {
         .await
         .context("Failed to initialize audit chain — refusing to start")?;
     tracing::info!("Audit log: {}", audit_path.display());
+
+    let checkpoint_interval = vellaveto_audit::checkpoint_interval_from_env();
+    if checkpoint_interval > 0 {
+        vellaveto_audit::spawn_periodic_checkpoints(
+            checkpoint_audit.clone(),
+            std::time::Duration::from_secs(checkpoint_interval),
+        );
+    } else {
+        tracing::warn!(
+            "SECURITY: VELLAVETO_CHECKPOINT_INTERVAL is 0 — periodic audit checkpoints disabled"
+        );
+    }
 
     // Set up encrypted audit store (only in local audit mode).
     // Wired into the bridge below — without that, the store is created on disk
@@ -511,6 +532,19 @@ async fn main() -> Result<()> {
     // Clean up
     let _ = child.kill().await;
     let _ = child.wait().await;
+
+    // Final checkpoint, covering entries since the last periodic one.
+    if let Err(e) = checkpoint_audit.sync().await {
+        tracing::error!("Failed to flush audit log on shutdown: {}", e);
+    }
+    match checkpoint_audit.create_checkpoint().await {
+        Ok(cp) => tracing::info!(
+            "Shutdown checkpoint created: {} ({} entries)",
+            cp.id,
+            cp.entry_count
+        ),
+        Err(e) => tracing::warn!("Failed to create shutdown audit checkpoint: {}", e),
+    }
 
     match proxy_result {
         Ok(()) => {

@@ -60,12 +60,22 @@ being rejected at write time. Entries with `sequence == 0` are accepted
 unconditionally for backward compatibility and skip the sequence check.
 Tracked as DOC-CRED-3 in [the audit log](AUDIT_LOG.md).
 
-**Checkpoints are opt-in.** They are disabled by default
-([Defaults](DEFAULTS.md)), and if `VELLAVETO_SIGNING_KEY` is unset a fresh key is
-generated per process — which makes checkpoints unverifiable across restarts.
-For the guarantee to mean anything, three things must be configured: enable
-checkpoints, set `VELLAVETO_SIGNING_KEY` to a persistent value, and pin
-`VELLAVETO_TRUSTED_KEY` on the verifying side.
+**Checkpoints are on by default; the trust anchor is not.** The server, both
+proxies and the shield write a signed checkpoint every
+`VELLAVETO_CHECKPOINT_INTERVAL` seconds (300 by default; 0 disables) and on
+shutdown. The key is `VELLAVETO_SIGNING_KEY` if set, or else a `<log>.signing-key`
+file created `0600` beside the audit log on first start and reused afterwards.
+A key file that is a symlink, is readable by group or others, or does not parse
+stops startup rather than being replaced. Only if the file cannot be created
+(a read-only directory) does a per-process key get used, with a warning.
+Because the key file lives beside the log, pin `VELLAVETO_TRUSTED_KEY` on the
+verifying side: without it, verification shows the chain is consistent under
+*its own* first key, not that the key is yours.
+
+Before this, only the server had a key, and its default key changed every
+restart, so the chain stopped verifying. The proxies and the shield had no key,
+so no checkpoint was ever written for their logs and tail truncation of those
+logs was undetectable.
 
 **Rotation:** Logs rotate at 100 MB by default. Each rotated file gets a timestamped name and a manifest entry for chain continuity verification.
 

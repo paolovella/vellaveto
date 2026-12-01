@@ -33,6 +33,7 @@ pub mod logger;
 pub mod merkle;
 mod redaction;
 mod rotation;
+pub mod signing_key;
 pub(crate) mod trusted_audit_fs;
 pub(crate) mod trusted_merkle_hash;
 mod types;
@@ -119,6 +120,10 @@ pub use types::{
 
 // Core logger
 pub use logger::AuditLogger;
+pub use signing_key::{
+    checkpoint_interval_from_env, configure_checkpoint_signing, resolve_signing_key,
+    spawn_periodic_checkpoints, trusted_key_from_env, ResolvedSigningKey, SigningKeySource,
+};
 
 // Redaction (free function used by external crates)
 pub use redaction::redact_keys_and_patterns;

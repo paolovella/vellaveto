@@ -89,6 +89,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Audit checkpoints on every binary, under a key that survives a restart.** Tail
+  truncation of an audit log is detected against signed checkpoints, which record how
+  many entries they covered. Two things undermined that:
+  - `vellaveto-http-proxy`, `vellaveto-proxy` (stdio) and `vellaveto-shield` built their
+    `AuditLogger` with no signing key, so `create_checkpoint()` always failed (the HTTP
+    proxy logged that at debug level) and no checkpoint was ever written for their logs.
+  - The server's fallback key changed on every restart, while verification pins the first
+    checkpoint's key. The chain therefore stopped verifying after any restart unless
+    `VELLAVETO_SIGNING_KEY` was set.
+
+  New `vellaveto_audit::signing_key`, used by all four:
+  - `VELLAVETO_SIGNING_KEY` if set; otherwise a `<log>.signing-key` file beside the audit
+    log, created with `O_EXCL` and mode `0600` and reused afterwards.
+  - An existing key file that is a symlink, not a regular file, accessible to group or
+    others, oversized or unparseable **stops startup**. It is never replaced, since a
+    replaced key would hide the tampering checkpoints exist to show.
+  - A per-process key, with a `SECURITY:` warning, only if the file cannot be created.
+
+  Each binary now checkpoints every `VELLAVETO_CHECKPOINT_INTERVAL` seconds (300 by
+  default) and on shutdown; the stdio proxy and the shield had no shutdown checkpoint.
+  `VELLAVETO_TRUSTED_KEY` parsing moved from the server into the same module.
+
+  Tests:
+  - the key survives a restart, and the earlier checkpoints still verify;
+  - a truncated log is caught;
+  - control: per-process keys break verification across a restart;
+  - the key-file refusals;
+  - `truncating_the_stdio_proxy_audit_log_is_detected` runs the real stdio binary twice and
+    truncates its log. It fails on the previous binary, which wrote no key and no checkpoint.
+
+  `*.signing-key` is gitignored. Docs claiming checkpoints were "disabled by default" are
+  corrected: the server already ran them every 300 s, under a key that changed per
+  process. Not fixed, and recorded in the README Limitations: the Helm chart's server
+  writes its audit log next to the read-only config mount, not to the PVC the chart
+  persists and ships.
 - **The hardened presets now enable the cross-session schema checks.** `fortress.toml`
   and `sandworm-hardened.toml` (both copies) set `governance.block_tool_drift = true`
   and `[schema_poisoning] enabled = true`, with a comment on the false-positive a

@@ -158,6 +158,7 @@ via `log_entry_with_acis` in the relay.
 | Agent identity validation | Y | Y | Y | Y | Y |
 | Call chain tracking | Y | Y | Y | Y | Y |
 | Audit logging (ACIS) | Y | Y | Y | Y | Y |
+| Signed audit checkpoints (persistent key, periodic + shutdown) | Y | Y | Y | Y | Y |
 | Rate limiting | — | Y | Y | Y | Y |
 | Output schema validation | Y | Y | Y | Y | Y |
 | Control char validation | Y | Y | Y | Y | Y |
@@ -204,6 +205,14 @@ query scan and denial-of-wallet run on all four transports and always write an
 audit entry, but they deny only when the matching `[governance] block_on_*`
 option is set, and all four default to `false`. A `Y` in those rows means the
 check runs and is audited on that transport, not that it blocks by default.
+
+**Signed checkpoints were server-only until the shared key module.** The
+stdio proxy, the HTTP proxy (which serves HTTP, WebSocket, gRPC and SSE) and
+the shield had no checkpoint signing key, so their logs never got a checkpoint
+and tail truncation of them could not be detected. All four binaries now take
+their key from `vellaveto_audit::signing_key` and checkpoint periodically and on
+shutdown; `truncating_the_stdio_proxy_audit_log_is_detected` shows it end to
+end on the stdio binary.
 
 **The config-gated detectors were never built by the HTTP proxy.**
 `vellaveto-http-proxy`'s `main.rs` set all six detector fields of `ProxyState`

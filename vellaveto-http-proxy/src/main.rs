@@ -517,7 +517,14 @@ async fn main() -> Result<()> {
 
     // Initialize audit logger
     let audit_path = PathBuf::from(&args.audit_log);
-    let mut audit_logger = AuditLogger::new(audit_path.clone());
+    // Checkpoint signing key (VELLAVETO_SIGNING_KEY, else a persistent 0600 key
+    // file beside the audit log). Without one, create_checkpoint() always
+    // failed here, so truncation of this proxy's log could not be detected.
+    let mut audit_logger = vellaveto_audit::configure_checkpoint_signing(
+        AuditLogger::new(audit_path.clone()),
+        &audit_path,
+    )
+    .map_err(|e| anyhow::anyhow!("audit checkpoint key: {e}"))?;
 
     // Wire custom PII patterns from config into audit logger
     if !policy_config.audit.custom_pii_patterns.is_empty() {
@@ -544,6 +551,19 @@ async fn main() -> Result<()> {
     }
 
     tracing::info!("Audit log: {}", audit_path.display());
+
+    let checkpoint_interval = vellaveto_audit::checkpoint_interval_from_env();
+    if checkpoint_interval > 0 {
+        vellaveto_audit::spawn_periodic_checkpoints(
+            audit.clone(),
+            Duration::from_secs(checkpoint_interval),
+        );
+        tracing::info!("Audit checkpoint task enabled (every {checkpoint_interval}s)");
+    } else {
+        tracing::warn!(
+            "SECURITY: VELLAVETO_CHECKPOINT_INTERVAL is 0 — periodic audit checkpoints disabled"
+        );
+    }
 
     // Session store
     let session_store =
@@ -1263,7 +1283,7 @@ async fn main() -> Result<()> {
             cp.id,
             cp.entry_count
         ),
-        Err(e) => tracing::debug!("Shutdown checkpoint skipped: {}", e),
+        Err(e) => tracing::warn!("Failed to create shutdown audit checkpoint: {}", e),
     }
 
     tracing::info!("Proxy shut down gracefully");

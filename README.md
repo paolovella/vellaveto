@@ -129,7 +129,7 @@ These invariants are enforced by concrete runtime capabilities:
 **Core guarantees:**
 - **Complete mediation** — request and response paths evaluated before tool execution and before model return
 - **Fail-closed** — errors, missing policies, and unresolved context all produce `Deny`
-- **Tamper-evident audit** — SHA-256 hash chain + Merkle proofs, with structured ACIS decision envelopes on every verdict. Ed25519 signed checkpoints are **opt-in**: enable them, set a persistent `VELLAVETO_SIGNING_KEY` (otherwise a fresh key is generated per process and checkpoints do not survive a restart), and pin `VELLAVETO_TRUSTED_KEY` when verifying. Timestamps come from the signing host's clock — signatures attest authorship, not time. See [Signing and timestamps](docs/SECURITY_MODEL.md#signing-and-timestamps).
+- **Tamper-evident audit** — SHA-256 hash chain + Merkle proofs, with structured ACIS decision envelopes on every verdict. Ed25519 signed checkpoints run on the server, both proxies and the shield, every 300 s and on shutdown, under a persistent key: `VELLAVETO_SIGNING_KEY`, or else a `0600` key file created beside the audit log. Pin `VELLAVETO_TRUSTED_KEY` when verifying. Timestamps come from the signing host's clock — signatures attest authorship, not time. See [Signing and timestamps](docs/SECURITY_MODEL.md#signing-and-timestamps).
 - **Content-bound attestation** — HMAC-SHA256 signed scan results on every response, cryptographically binding injection/DLP/schema verdicts to the response content hash. Consumers verify with `SDK.verify_attestation()`. Set `VELLAVETO_ATTESTATION_SECRET` to enable.
 - **Public security contract** — [Security Guarantees](docs/SECURITY_GUARANTEES.md) + [Assurance Case](docs/ASSURANCE_CASE.md) with reproducible evidence
 
@@ -429,9 +429,9 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13161 |
+| Rust tests | 13172 |
 | SDK tests | 1060 |
-| Total tests tracked by manifest | 14221 |
+| Total tests tracked by manifest | 14232 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
@@ -701,9 +701,25 @@ are hedged the way they are.
   never reach the evaluator (see [MCPSEC Benchmark](#mcpsec-benchmark)).
 - **`schema_poisoning` defaults to `false`.** `fortress` and `sandworm-hardened` enable it,
   together with `governance.block_tool_drift`; the other presets leave both off.
-- **Signed checkpoints are opt-in and need a persistent key.** Without
-  `VELLAVETO_SIGNING_KEY` a fresh key is generated per process and checkpoints do not survive
-  a restart. Signatures attest authorship, not time.
+- **Checkpoint signatures prove less than they may seem to.** Every binary now signs
+  checkpoints with a persistent key, but:
+  - The key file sits beside the audit log, so whoever can rewrite that directory can also
+    replace the key. Key continuity makes a replaced key fail verification, but only pinning
+    `VELLAVETO_TRUSTED_KEY` stops a whole chain re-signed under a new key from verifying.
+  - If the audit directory is not writable, the key is per-process, with a `SECURITY:`
+    warning, and checkpoints stop verifying after a restart.
+  - There is no permission check on the key file on Windows.
+  - Signatures attest authorship, not time.
+
+  Until this release only the server had a key at all, and its fallback key changed on every
+  restart. The proxies and the shield could not write a checkpoint, so truncation of their
+  logs went undetected.
+- **The Helm chart's server writes its audit log to the read-only config mount.** The server
+  writes `audit.log` next to its `--config` file. In the chart that is `/etc/vellaveto`, a
+  read-only ConfigMap mount, while the PVC and the log shipper use `/var/lib/vellaveto/audit.log`.
+  The chart's `vellaveto.audit.logPath` value is not rendered anywhere. For the same reason the
+  checkpoint key cannot be created there and falls back to a per-process key unless
+  `VELLAVETO_SIGNING_KEY` is supplied, for example from a Secret.
 
 ### Maturity
 
