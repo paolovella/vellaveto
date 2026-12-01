@@ -219,6 +219,57 @@ else
     fi
 fi
 
+# The number of built-in PII patterns must match vellaveto-audit/src/pii.rs.
+#
+# README.md and docs/SECURITY_MODEL.md state it in words, in four places, and it
+# had drifted: they said "seven" -- "no file paths" -- after IPv6 and path
+# patterns were added, so the docs undersold the Shield and misdescribed what
+# the audit log redacts. The audit profile is the full set minus the
+# sanitizer-only categories, so that number is derived and checked too.
+pii_rs="$PROJECT_DIR/vellaveto-audit/src/pii.rs"
+number_word() {
+    case "$1" in
+        1) echo one ;; 2) echo two ;; 3) echo three ;; 4) echo four ;;
+        5) echo five ;; 6) echo six ;; 7) echo seven ;; 8) echo eight ;;
+        9) echo nine ;; 10) echo ten ;; 11) echo eleven ;; 12) echo twelve ;;
+        *) echo "$1" ;;
+    esac
+}
+if [ ! -f "$pii_rs" ]; then
+    fail "missing $pii_rs"
+else
+    # Pattern names inside all_patterns(): a quoted lowercase name opening a
+    # tuple, either on the tuple's first line or on the line after "(".
+    pii_total="$(awk '/fn all_patterns\(\)/ {in_fn=1} in_fn && /^    \];/ {exit}
+        in_fn && /^[[:space:]]*\(?"[a-z0-9_]+",/ {n++} END {print n+0}' "$pii_rs")"
+    sanitizer_only="$(grep -E '^const SANITIZER_ONLY_CATEGORIES' "$pii_rs" \
+        | grep -oE '"[a-z0-9_]+"' | wc -l | tr -d ' ')"
+    if [ -z "$pii_total" ] || [ "$pii_total" -eq 0 ] || [ -z "$sanitizer_only" ] || [ "$sanitizer_only" -eq 0 ]; then
+        fail "parsed no PII patterns out of $pii_rs (did all_patterns() or SANITIZER_ONLY_CATEGORIES change shape?)"
+    else
+        total_word="$(number_word "$pii_total")"
+        audit_word="$(number_word $((pii_total - sanitizer_only)))"
+        # check_pii_claim FILE BEFORE AFTER EXPECTED: the word between the two
+        # fixed phrases must name the count.
+        check_pii_claim() {
+            local file="$1" before="$2" after="$3" expected="$4"
+            local claimed
+            claimed="$(grep -oE "${before}[A-Za-z]+${after}" "$PROJECT_DIR/$file" | head -1 \
+                | sed -E "s/^${before}([A-Za-z]+)${after}$/\\1/" || true)"
+            if [ -z "$claimed" ]; then
+                fail "could not find the PII pattern count claim '${before}N${after}' in $file (was it reworded?)"
+            elif [ "$(echo "$claimed" | tr '[:upper:]' '[:lower:]')" != "$expected" ]; then
+                fail "$file says '$claimed' PII patterns but vellaveto-audit/src/pii.rs defines $expected"
+            fi
+        }
+        check_pii_claim README.md 'patterns are the ' ' listed above' "$total_word"
+        check_pii_claim README.md 'PII detection is ' ' mostly US-centric' "$total_word"
+        check_pii_claim README.md '\| ' ' built-in patterns, mostly US-centric' "$total_word"
+        check_pii_claim docs/SECURITY_MODEL.md 'the built-in set is ' ' ' "$total_word"
+        check_pii_claim docs/SECURITY_MODEL.md 'redaction uses ' ' of the' "$audit_word"
+    fi
+fi
+
 if [ "$failures" -ne 0 ]; then
     exit 1
 fi

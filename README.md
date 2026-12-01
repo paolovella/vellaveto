@@ -79,17 +79,19 @@ restore path for a value they never saw.
 
 | Layer | What It Protects | How |
 |---|---|---|
-| **PII sanitization** | Emails, US SSNs, US phone numbers, credit card numbers (Luhn-checked), IPv4 addresses, JWTs, AWS key IDs | Bidirectional replacement with `[PII_{CAT}_{TOKEN}]` placeholders (16 random hex chars) — provider never sees originals |
+| **PII sanitization** | Emails, US SSNs, US phone numbers, credit card numbers (Luhn-checked), IPv4 and IPv6 addresses, JWTs, AWS key IDs, file paths (POSIX, `~/`, Windows) | Bidirectional replacement with `[PII_{CAT}_{TOKEN}]` placeholders (16 random hex chars) — provider never sees originals |
 | **Encrypted local audit** | Full interaction history | Every intercepted request and response, recorded before sanitization so you can see what was stripped. XChaCha20-Poly1305 + Argon2id, optional Merkle chaining, stored on your machine, not the provider's. Requires `audit_mode = "local"` and a passphrase |
 | **Session isolation** | Cross-session correlation | Each session gets its own PII mapping table and a fresh credential, so a placeholder or credential from one session is meaningless in another. Enable with `shield.session_isolation` |
 | **Credential vault** | API keys, tokens passed through tool calls | Blind credential binding — provider sees the tool call but not the credential value |
 | **Stylometric resistance** | Writing style fingerprinting | Whitespace, punctuation, emoji, and filler word normalization so your writing patterns are not identifiable |
-| **Warrant canary** | Legal compulsion transparency | Verification for Ed25519-signed canaries. Issuance and publication are not yet shipped — see [Warrant canary](docs/SECURITY_MODEL.md#warrant-canary) for what a canary does and does not establish |
+| **Warrant canary** | Legal compulsion transparency | The `vellaveto-canary` CLI creates, signs and verifies Ed25519 canaries; no canary has been published yet — see [Warrant canary](docs/SECURITY_MODEL.md#warrant-canary) for what a canary does and does not establish |
 
-**Scope of PII detection.** The built-in patterns are the seven listed above and
+**Scope of PII detection.** The built-in patterns are the nine listed above and
 are **US-centric** — there is no IBAN, NHS number, EU national ID, passport, or
-non-US phone format, and **file paths and personal names are not detected**.
-Non-US and site-specific PII must be supplied as `CustomPiiPattern` entries. See
+non-US phone format, and **personal names are not detected**. File paths are
+replaced only by the Shield's outbound sanitizer, never redacted from the audit
+log, where the path is the record. Non-US and site-specific PII must be supplied as
+`CustomPiiPattern` entries. See
 [Security Model](docs/SECURITY_MODEL.md) for the pattern list.
 
 The Shield runs locally as `vellaveto-shield` and is licensed under **MPL-2.0** — no enterprise license required.
@@ -394,7 +396,7 @@ than a list of things that deny.
 | **Approval Gates** | Bound, replay-safe, single-use approvals with session + fingerprint binding. Irreversible actions classified and gated. Human-readable fact summaries, lineage drift invalidation, structured containment context, trust/taint summaries, and risk scores preserved through pending, approve, and deny flows. | [Security Model](docs/SECURITY_MODEL.md) |
 | **Discovery** | Auto-discover MCP servers, tools, resources via topology graph. Detect drift, tool shadowing, namespace collisions. Topology guard as pre-policy filter. | [Architecture](#architecture) |
 | **Audit & Compliance** | Tamper-evident logs (SHA-256 + Merkle + Ed25519), ACIS decision envelopes, ZK proofs (Pedersen + Groth16), OTel-compatible span export, Annex IV documentation generator, Article 73 incident reports with cross-regulation deadlines, FRIA data export, evidence packs for 12 frameworks. | [Compliance](docs/COMPLIANCE.md) |
-| **Session Isolation** | Per-session PII mapping tables, credential rotation, context window isolation, and stylometric normalization, so a placeholder or credential from one session is meaningless in another. Correlation headers can be withheld from upstream (`shield.strip_privacy_headers`). Traffic padding is not yet wired — its framing needs peer negotiation. | [Consumer Shield](examples/presets/consumer-shield.toml) |
+| **Session Isolation** | Per-session PII mapping tables, credential rotation, context window isolation, and stylometric normalization, so a placeholder or credential from one session is meaningless in another. Correlation headers can be withheld from upstream (`shield.strip_privacy_headers`). Traffic padding (`shield.traffic_padding`) is negotiated per client: only a client sending `X-Vellaveto-Padding: v1` gets padded responses, and no shipped client does yet. | [Consumer Shield](examples/presets/consumer-shield.toml) |
 | **Consumer Shield** | User-side PII sanitization, encrypted local audit (XChaCha20-Poly1305), credential vault, warrant canary. All boundary enforcement running client-side. | [Consumer Shield](examples/presets/consumer-shield.toml) |
 | **Deployment** | 6 modes: HTTP, stdio, WebSocket, gRPC, gateway, consumer shield. K8s operator (3 CRDs), Helm chart, Terraform provider, VS Code extension. | [Deployment](docs/DEPLOYMENT.md) |
 
@@ -509,9 +511,9 @@ are hedged the way they are.
   being concrete about: the **entire dependency tree is trusted, not verified** — that
   document lists rustc/LLVM, tokio, serde, rustls, ring and others as assumed correct — and
   the Python, TypeScript, Go and Java SDKs are outside the reach of these Rust-based tools
-  altogether. The one thing now tied across that boundary is the wire shape of `Verdict`:
-  a golden test in `vellaveto-types` pins the JSON serde actually emits, and each SDK has
-  fixtures asserting the same literals. That is a contract check, not verification.
+  altogether. What ties them to the server is contract testing, not verification: golden
+  tests in `vellaveto-types` pin the wire shapes of `Verdict` and `EvaluationContext`, and
+  `sdk-live-contract.yml` runs all four SDKs against a real server (next entry).
 
 - **Only part of the SDK surface is checked against a real server.** Every SDK suite mocks
   HTTP, so on its own it shows only that an SDK agrees with itself — and three separate wire
@@ -547,8 +549,8 @@ are hedged the way they are.
 - **One advisory is suppressed, and CI now enforces the reason.** `RUSTSEC-2026-0459`
   (CVE-2026-119375, 6.8 medium, bundled C SQLite) is ignored in `.cargo/audit.toml`, because
   `libsqlite3-sys` reaches `Cargo.lock` via `sqlx-sqlite` while only `sqlx`'s Postgres
-  features are enabled, so the vulnerable C is never compiled or shipped. The two older
-  entries in that file are suppressed on the same grounds.
+  features are enabled, so the vulnerable C is never compiled or shipped. The one older
+  entry, `RUSTSEC-2023-0071` (`rsa`, via `sqlx-mysql`), is suppressed on the same grounds.
 
   This used to end "nothing currently detects it", which was true and is no longer: the
   `Guard the libsqlite3-sys advisory suppression still applies` step in `ci.yml` fails the
@@ -603,10 +605,11 @@ are hedged the way they are.
   NAT, rotatable from a pool, and it would throttle unrelated callers sharing an address.
   The stdio relay is unaffected either way: one session per process, so there is no
   eviction to exploit.
-- **Neither hardening preset enables the four gates.** `fortress.toml` and
-  `sandworm-hardened.toml` leave all four at their default `false`, so choosing the most
-  hardened preset does not turn on the hardening that exists. `block_tool_drift`, the
-  governance gate these follow, is absent from every preset too.
+- **The hardening presets omit two gates that exist.** `fortress.toml` and
+  `sandworm-hardened.toml` do turn on all four `block_on_*` gates, but no preset sets
+  `governance.block_tool_drift` or enables `schema_poisoning`, so choosing the most
+  hardened preset still leaves both off. (This entry used to say neither preset enabled
+  the four gates; that stopped being true when the presets were updated.)
 - **A newly published advisory is only caught by the scheduled runs.** This is the real
   gap, and it is narrower than the claim that used to stand here — which said the gates do
   not run on push and that a regression reaching `main` could go unflagged for a week. Both
@@ -650,8 +653,12 @@ are hedged the way they are.
   `unmaintained = "none"` so cargo-deny does not duplicate the class; and
   `security-audit.yml` denies `unsound` and `yanked` but not `unmaintained`. The monitor prints
   the kinds and counts on every run, so they are visible rather than silent, but they do
-  not fail CI. One instance today: `chrono` (RUSTSEC-2026-0543), which has no fixed
-  version — 0.4.45 is the latest release — and is on the [Roadmap](#roadmap) to replace.
+  not fail CI. Two instances today: `chrono` (RUSTSEC-2026-0543), which has no fixed
+  version — 0.4.45 is the latest release — and is on the [Roadmap](#roadmap) to replace;
+  and `derivative` (RUSTSEC-2024-0388), a build-time proc-macro reached only through the
+  opt-in `zk-audit` feature's `ark-*` crates. The second used to be hidden by an ignore in
+  `.cargo/audit.toml`, which that file's own rules reserve for vulnerabilities; it is now
+  reported like any other unmaintained crate.
   Vulnerabilities, unsoundness and yanked releases all still block.
 - **The monitoring has had a blind spot on its own failure path.** From 2026-10-13 the
   dependency monitor reported 17 real RustSec advisories as *"advisory posture UNKNOWN"* for
@@ -667,11 +674,13 @@ are hedged the way they are.
 
 - **No Windows target.** Release binaries cover Linux (x86_64, aarch64, musl) and macOS
   (x86_64, aarch64); CI runs on Linux. See [Platform support](#consumer-shield--protect-users-from-ai-providers).
-- **PII detection is seven US-centric patterns**, with no file paths and no personal names —
+- **PII detection is nine mostly US-centric patterns**, with no personal names —
   see [Scope of PII detection](#consumer-shield--protect-users-from-ai-providers).
-- **Warrant canary is verification only.** Issuance and publication are not shipped and no
-  canary has been published.
-- **Traffic padding is not wired.** Its framing needs peer negotiation.
+- **No warrant canary has been published.** The `vellaveto-canary` CLI creates, signs and
+  verifies one, and a daily freshness check exists, but there is nothing yet to check.
+- **Traffic padding has no client.** It is wired and negotiated per client
+  (`X-Vellaveto-Padding: v1`), because a padded body is not valid JSON; no shipped client
+  sends that header yet.
 - **Post-quantum signatures are partial.** Hybrid Ed25519 + ML-DSA-65 covers audit
   checkpoints and rotation manifests, not evidence packs, warrant canaries, agent cards, or
   capability tokens.
@@ -728,9 +737,9 @@ check is tracked in [docs/BOUNDARY_INVENTORY.md](docs/BOUNDARY_INVENTORY.md) Sec
 | Gap | Current state |
 |---|---|
 | Windows target | Not built or tested; POSIX-only env allowlist, `0o600` hardening is a Unix no-op. |
-| Non-US PII patterns | Seven US-centric patterns. No IBAN, NHS number, EU national ID, passport, or non-US phone. |
-| File paths and personal names | Not detected at all. |
-| Traffic padding | Implemented but not wired — the framing needs peer negotiation. |
+| Non-US PII patterns | Nine built-in patterns, mostly US-centric. No IBAN, NHS number, EU national ID, passport, or non-US phone. |
+| Personal names | Not detected. File paths are, by the Shield's outbound sanitizer only. |
+| Traffic padding | Wired, negotiated per client; no shipped client negotiates it yet. |
 | PQC signatures | Hybrid Ed25519 + ML-DSA-65 covers audit checkpoints and rotation manifests only; not evidence packs, canaries, agent cards, or capability tokens. |
 | DPoP | HTTP proxy OAuth path only, not every transport. |
 | A2A card verification | A2A listener only; the stdio relay does not verify Agent Cards, and `a2a` is off by default. |

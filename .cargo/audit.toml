@@ -29,10 +29,12 @@ ignore = [
   # code is not compiled in default or postgres-store builds. Upstream has no
   # patched release (Marvin attack; `rsa` lists no fixed version).
   "RUSTSEC-2023-0071",
-  # REVIEW BY 2027-03-31: Transitive via optional `vellaveto-audit/zk-audit`
-  # dependencies (`ark-*`). `zk-audit` is opt-in and excluded from default CI paths.
-  # Upstream does not yet expose a compatible fixed release path.
-  "RUSTSEC-2024-0388",
+  # RUSTSEC-2024-0388 (`derivative`) used to be listed here. It is an
+  # `informational = "unmaintained"` notice, not a vulnerability, so by the rule
+  # above it never belonged in this list -- and since neither cargo-audit
+  # invocation fails on unmaintained crates, ignoring it only hid it from the
+  # monitor's report. It is reported now, like `chrono`. (It arrives as a
+  # build-time proc-macro via the opt-in `zk-audit` feature's `ark-*` crates.)
   # REVIEW BY 2027-05-31: CVE-2026-119375 in the bundled C SQLite compiled by
   # `libsqlite3-sys`. Same shape as RUSTSEC-2023-0071 above: the crate reaches
   # `Cargo.lock` through `sqlx-sqlite` 0.8.6, which `sqlx` 0.8 resolves for all
@@ -43,9 +45,14 @@ ignore = [
   # nor shipped. The advisory's fix (>=0.39.0) is unreachable while `sqlx` 0.8
   # pins `sqlx-sqlite` 0.8.6; clearing it for real needs a `sqlx` major upgrade.
   #
-  # This justification depends on `sqlx`'s `sqlite` feature staying off. Nothing
-  # currently detects it being turned on -- if it is, this entry silently stops
-  # being true and the CVE becomes live. A guard asserting the crate stays out of
-  # the graph would be the durable fix.
+  # Correction: that `cargo tree` form does not print "did not match any
+  # packages". With `--all-features --target all` it prints "nothing to print"
+  # and exits 0 whether or not the crate is present; "did not match" (exit 101)
+  # comes from the default-feature form. The conclusion stands, the evidence was
+  # misquoted.
+  #
+  # This justification depends on `sqlx`'s `sqlite` feature staying off, and CI
+  # now checks it: the `Guard the libsqlite3-sys advisory suppression still
+  # applies` step in ci.yml fails if the crate enters the compiled graph.
   "RUSTSEC-2026-0459",
 ]

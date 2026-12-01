@@ -89,18 +89,24 @@ Vellaveto applies multi-layer redaction before writing audit logs:
 
 **Sensitive value prefixes** (always redacted): `sk-` (OpenAI/Anthropic), `AKIA` (AWS), `ghp_`/`gho_`/`ghs_` (GitHub), `xoxb-`/`xoxp-` (Slack), `Bearer`/`Basic` (auth headers), `sk_live_` (Stripe), `AIza` (Google), `SG.` (SendGrid), `npm_`, `pypi-`
 
-**PII patterns** (extensible): the built-in set is exactly seven — email
-addresses, US SSNs, US phone numbers, credit card numbers (Luhn-validated),
-IPv4 addresses, JWTs, and AWS key IDs.
+**PII patterns** (extensible): the built-in set is nine — email addresses, US
+SSNs, US phone numbers, credit card numbers (Luhn-validated), IPv4 and IPv6
+addresses, JWTs, AWS key IDs, and filesystem paths (POSIX absolute, `~/`, and
+Windows `C:\`; at least two segments, so a bare `/tmp` or "and/or" does not
+match). Defined in `vellaveto-audit/src/pii.rs`.
 
 These defaults are **US-centric and deliberately narrow**. Not covered: IBANs,
-NHS numbers, EU/UK national IDs, passport numbers, non-US phone formats, IPv6
-addresses, **filesystem paths**, and **personal names**. Add site-specific
-patterns as `CustomPiiPattern` entries; each is checked by
-`validate_regex_safety()` for ReDoS-prone constructs before being compiled.
+NHS numbers, EU/UK national IDs, passport numbers, non-US phone formats, and
+**personal names**. Add site-specific patterns as `CustomPiiPattern` entries;
+each is checked by `validate_regex_safety()` for ReDoS-prone constructs before
+being compiled.
 
-The same pattern set backs the Consumer Shield's `QuerySanitizer`, so the
-Shield's sanitization coverage is identical to the list above.
+**The audit log and the Consumer Shield use different subsets.** Audit
+redaction uses eight of the nine: it never redacts file paths, because in an
+audit log the path *is* the record (`file.read "[REDACTED]"` documents nothing,
+and OWASP MCP09 depends on parameters being logged). The Shield's
+`QuerySanitizer` uses all nine, because a path leaving the machine —
+`/Users/jane/medical/...` — names a person and their business.
 
 Redaction level is configurable: `Off`, `KeysOnly`, `KeysAndPatterns` (default), `High`.
 

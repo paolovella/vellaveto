@@ -1007,6 +1007,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **Six stale or wrong entries in the README's Limitations, found by checking each against
+  the tree.** The section is the list of claims a reviewer weighs first, so an entry that
+  undersells is as misleading as one that oversells:
+  - *"Traffic padding is not wired"* (also in CLAUDE.md and two README tables): it is
+    wired and negotiated per client (`X-Vellaveto-Padding: v1`); what is missing is a
+    client that negotiates it.
+  - *"Warrant canary is verification only; issuance not shipped"*: the `vellaveto-canary`
+    CLI creates and signs canaries. What is missing is a published one.
+  - *"PII detection is seven US-centric patterns, with no file paths"*: there are nine,
+    including IPv6 and file paths, which the Shield replaces outbound and the audit log
+    deliberately keeps. `docs/SECURITY_MODEL.md` made the same claims and also said the
+    audit log and the Shield use an identical set; they do not, by design, and it now
+    says which differs and why.
+  - *"Neither hardening preset enables the four gates"*: both do. The still-true part is
+    narrower -- no preset sets `block_tool_drift` or enables `schema_poisoning`.
+  - *"The one thing tied across the SDK boundary is `Verdict`"*: `EvaluationContext` is
+    pinned too, and the live-server contract job runs all four SDKs.
+  - *"The two older entries in `.cargo/audit.toml` are suppressed on the same grounds"*:
+    only one is. `RUSTSEC-2024-0388` (`derivative`) is an unmaintained notice, which that
+    file's own rules exclude from its vulnerability-only list; since no `cargo audit`
+    invocation fails on unmaintained crates, the ignore did nothing but hide it from the
+    report. It is removed, and `derivative` is now listed beside `chrono` as reported, not
+    blocked -- `cargo audit` still exits 0, checked before and after. The same file's
+    comment also still quoted the `cargo tree` output the README had already corrected,
+    and said nothing guards the SQLite suppression, which a CI step now does; both fixed.
+
 - **The README now has a findable `Limitations` section.** It had none. The only
   limitations-titled heading was "Former Limitations (Now Resolved)", opening "All four
   previously documented limitations have been addressed" — so a reader looking for known
