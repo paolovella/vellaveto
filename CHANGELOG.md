@@ -89,6 +89,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Cleared three npm advisories published against unchanged code**, which turned
+  `Dependency Audit (npm)` and `supply-chain-scan` red on this branch without any npm
+  change in it. `react-router` 8.4.0 -> 8.5.3 in `admin-console` (GHSA-2rq8-3rm6-2w8f,
+  SSR denial of service; GHSA-qhgm-jj2j-75wj, prototype pollution; both high, and a
+  production dependency there, so the supply-chain scan blocked on it) and `cross-spawn`
+  7.0.6 -> 7.1.2 in `admin-console` and `sdk/typescript` (GHSA-ghv9-86vm-4v8m, critical,
+  command injection on Windows batch files; dev-only in both, reported by the scan and
+  blocked by `npm audit --audit-level=high`). Lockfile-only: both fixes sit inside the
+  existing `package.json` ranges. Checked rather than assumed: `admin-console`
+  typechecks, passes its vitest suite and builds; the TypeScript SDK passes its suite;
+  `npm audit` reports zero findings in both.
+
 - **Cross-transport fallback could execute one tool call twice.** With
   `transport.cross_transport_fallback` enabled (opt-in, off by default), the HTTP proxy
   re-sent a request to the next transport whenever an attempt failed -- including a
