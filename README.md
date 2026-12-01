@@ -429,9 +429,9 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13140 |
+| Rust tests | 13143 |
 | SDK tests | 1060 |
-| Total tests tracked by manifest | 14200 |
+| Total tests tracked by manifest | 14203 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |

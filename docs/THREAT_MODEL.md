@@ -505,20 +505,29 @@ A slow or failing upstream is enough to trigger it; no attacker is needed.
 - Every allowed `tools/call` and `resources/read` is audited before it is
   forwarded, on every transport, so each execution can be matched to a decision.
 
-**Evidence:** integration-tested on the HTTP transport.
-`every_upstream_execution_is_backed_by_exactly_one_allow_*` in
-`vellaveto-http-proxy/tests/proxy_integration.rs` sends allowed, denied and
-unknown calls through the proxy and checks the upstream's own record of what
-ran against the audit log: every execution must match exactly one Allow, and
-no denied call may run. It runs on the default path and with fallback enabled
-against an upstream that acts and answers late. The `at_most_once_tests`
-modules in `smart_fallback.rs` and `fallback.rs` cover each failure mode.
+**Evidence:** cross-checked end to end on all four transports. Each test sends
+allowed, denied and unknown tool calls, a reused JSON-RPC id and a resource
+read, then checks the upstream's own record of what ran against the audit log:
+every execution must match exactly one Allow, no denied call may run, and no
+call may run twice.
+
+| Transport | Test |
+|---|---|
+| HTTP | `every_upstream_execution_is_backed_by_exactly_one_allow_{default_path,cross_transport_fallback}` in `vellaveto-http-proxy/tests/proxy_integration.rs` |
+| WebSocket | `every_upstream_execution_is_backed_by_exactly_one_allow_websocket`, same file |
+| gRPC | `test_grpc_every_upstream_execution_is_backed_by_exactly_one_allow` in `vellaveto-http-proxy/src/proxy/grpc/tests.rs` (`--features grpc`) |
+| stdio | `every_child_execution_is_backed_by_exactly_one_allow_stdio` in `vellaveto-proxy/tests/execution_cross_check.rs`, which runs the real binary in front of a recording child |
+
+Each is shown failing when its transport's allow record is replaced by a
+Deny. The HTTP fallback variant runs against an upstream that acts and answers
+late; the `at_most_once_tests` modules in `smart_fallback.rs` and `fallback.rs`
+cover each fallback failure mode.
 
 **Not covered:** the upstream itself. At-most-once holds only up to the proxy:
 a client that retries after an unknown outcome, or an upstream that applies a
 call twice, is outside what the proxy can prevent. Idempotency keys passed to
-the upstream are not implemented. The cross-check covers the HTTP transport
-only.
+the upstream are not implemented. The cross-check covers `tools/call` and
+`resources/read`, not tasks or extension methods.
 
 *Found by comparing Vellaveto against Ullr-AI, whose guarantee G7 is that each
 approval produces at most one effective execution.*

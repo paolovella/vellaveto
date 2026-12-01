@@ -58,6 +58,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entry changed nothing the client sees. This is Ullr-AI's "policy bypass" metric applied
   to Vellaveto.
 
+- **The execution/decision cross-check now covers stdio, WebSocket and gRPC.** Same corpus
+  and assertions as the HTTP check, per transport: WebSocket in `proxy_integration.rs`
+  against a recording WebSocket upstream; gRPC in `grpc/tests.rs` (`--features grpc`,
+  which CI runs in its own matrix entry) through `McpGrpcService::call`; and stdio in the
+  new `vellaveto-proxy/tests/execution_cross_check.rs`, which runs the real
+  `vellaveto-proxy` binary in front of a POSIX-shell child that logs every line it
+  receives -- the first test of the stdio binary end to end. All three passed on their
+  first run: unlike HTTP, they already recorded every allow and forwarded each call once.
+  Each is shown failing when its transport's allow record is replaced by a Deny. A first
+  gRPC mutation hit the wrong one of the file's six identical audit blocks and the test
+  stayed green; the `tools/call` block was then located by handler and mutated, and it
+  failed. Recorded because a mutation that survives is only evidence once you know what
+  it changed.
+
 - **`sdk-live-contract.yml`: the four SDKs against a real server.** Builds the server from
   the same commit, starts it with `examples/default.toml` and a random API key, and runs a
   live test in each SDK against shared expectations in `sdk/contract/live-cases.json`:

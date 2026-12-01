@@ -186,8 +186,10 @@ WebSocket and gRPC recorded theirs. Both are now audited before forwarding.
 `every_upstream_execution_is_backed_by_exactly_one_allow_*` in
 `vellaveto-http-proxy/tests/proxy_integration.rs` compares what the upstream
 executed against the audit log, which is how the gap was found; a test of the
-response alone could not see it. The other transports have no such
-cross-check yet.
+response alone could not see it. stdio, WebSocket and gRPC now have the same
+cross-check (listed under Duplicate Execution in `docs/THREAT_MODEL.md`); all
+three already recorded their allows, and each test is shown failing when that
+record is removed.
 
 **The last four rows are gated and ship off.** Jailbreak, token leakage, MINJA
 query scan and denial-of-wallet run on all four transports and always write an

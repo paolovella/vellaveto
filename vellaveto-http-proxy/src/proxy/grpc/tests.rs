@@ -4326,3 +4326,160 @@ async fn grpc_dow_gate_records_against_the_global_window() {
         "the gRPC gate must record against the principal's global window"
     );
 }
+
+// ════════════════════════════════
+// EXECUTION ↔ DECISION CROSS-CHECK (gRPC)
+// ════════════════════════════════
+//
+// The same check as `every_upstream_execution_is_backed_by_exactly_one_allow_*`
+// in tests/proxy_integration.rs, over the gRPC transport: what the upstream
+// actually ran, compared with what the audit log says was decided.
+
+fn grpc_call_marker(msg: &Value) -> String {
+    msg["params"]["arguments"]["path"]
+        .as_str()
+        .or_else(|| msg["params"]["uri"].as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+#[tokio::test]
+async fn test_grpc_every_upstream_execution_is_backed_by_exactly_one_allow() {
+    use std::sync::{Arc, Mutex};
+
+    // An upstream that records the marker of every call it executes.
+    let executed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = executed.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let log = log.clone();
+            async move {
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                if msg["method"] == "tools/call" || msg["method"] == "resources/read" {
+                    log.lock()
+                        .expect("execution log")
+                        .push(grpc_call_marker(&msg));
+                }
+                axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": msg.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {"content": [{"type": "text", "text": "done"}]}
+                }))
+            }
+        }),
+    );
+    let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
+        return;
+    };
+    let addr = listener.local_addr().expect("listener addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut state = make_test_state();
+    state.upstream_url = format!("http://{addr}/mcp");
+    let policies = vec![
+        vellaveto_types::Policy {
+            id: "read_file:*".to_string(),
+            name: "Allow file reads".to_string(),
+            policy_type: vellaveto_types::PolicyType::Allow,
+            priority: 10,
+            path_rules: None,
+            network_rules: None,
+        },
+        vellaveto_types::Policy {
+            id: "bash:*".to_string(),
+            name: "Block bash".to_string(),
+            policy_type: vellaveto_types::PolicyType::Deny,
+            priority: 100,
+            path_rules: None,
+            network_rules: None,
+        },
+        vellaveto_types::Policy {
+            id: "resources:read".to_string(),
+            name: "Allow resource reads".to_string(),
+            policy_type: vellaveto_types::PolicyType::Allow,
+            priority: 10,
+            path_rules: None,
+            network_rules: None,
+        },
+    ];
+    state.engine = std::sync::Arc::new(
+        vellaveto_engine::PolicyEngine::with_policies(false, &policies).expect("compile"),
+    );
+    state.policies = std::sync::Arc::new(policies);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let audit_path = dir.path().join("audit.log");
+    state.audit = std::sync::Arc::new(vellaveto_audit::AuditLogger::new(audit_path.clone()));
+    let session_id = state.sessions.get_or_create(None);
+
+    let call = |id: i64, tool: &str, marker: &str| {
+        json!({"id": id, "method": "tools/call",
+               "params": {"name": tool, "arguments": {"path": marker}}})
+    };
+    let corpus: Vec<(Value, bool)> = vec![
+        (call(1, "read_file", "/tmp/xcheck-allowed"), true),
+        (call(2, "bash", "/tmp/xcheck-denied"), false),
+        (call(3, "no_such_tool", "/tmp/xcheck-unknown"), false),
+        (call(4, "read_file", "/tmp/xcheck-replayed-a"), true),
+        (call(4, "read_file", "/tmp/xcheck-replayed-b"), true),
+        (
+            json!({"id": 5, "method": "resources/read",
+                   "params": {"uri": "file:///tmp/xcheck-resource"}}),
+            true,
+        ),
+    ];
+
+    let state = std::sync::Arc::new(state);
+    let svc = service::McpGrpcService::new(state.clone(), 100);
+    for (msg, _) in &corpus {
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id_oneof: Some(json_rpc_request::IdOneof::IdInt(
+                msg["id"].as_i64().expect("id"),
+            )),
+            method: msg["method"].as_str().expect("method").to_string(),
+            params: Some(json_to_prost_struct(&msg["params"], 0).expect("params")),
+        };
+        let mut request = TonicRequest::new(req);
+        request.metadata_mut().insert(
+            interceptors::METADATA_MCP_SESSION_ID,
+            session_id.parse().expect("metadata session id"),
+        );
+        let _ =
+            <service::McpGrpcService as proto::mcp_service_server::McpService>::call(&svc, request)
+                .await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let executed = executed.lock().expect("execution log").clone();
+    let entries: Vec<Value> = std::fs::read_to_string(&audit_path)
+        .expect("read audit log")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse audit entry"))
+        .collect();
+    for (msg, allowed) in &corpus {
+        let marker = grpc_call_marker(msg);
+        let runs = executed.iter().filter(|m| **m == marker).count();
+        let allows = entries
+            .iter()
+            .filter(|e| e["verdict"] == json!("Allow"))
+            .filter(|e| e["metadata"].get("event").is_none())
+            .filter(|e| {
+                e["action"]["parameters"]["path"] == json!(marker)
+                    || e["action"]["parameters"]["uri"] == json!(marker)
+            })
+            .count();
+        assert!(runs <= 1, "{marker} executed {runs} times: {executed:?}");
+        assert_eq!(
+            runs, allows,
+            "{marker}: {runs} execution(s) but {allows} Allow decision(s)"
+        );
+        if *allowed {
+            assert_eq!(allows, 1, "{marker} should have been allowed once");
+        } else {
+            assert_eq!(runs, 0, "{marker} was denied but executed");
+        }
+    }
+}

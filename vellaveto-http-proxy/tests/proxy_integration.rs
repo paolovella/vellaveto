@@ -9036,9 +9036,18 @@ async fn run_execution_decision_cross_check(
     }
     // Let any late duplicate reach the upstream before counting.
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_executions_match_decisions(&corpus, &executed, &audit_path).await;
+}
 
+/// The cross-check itself, shared by every transport: what the upstream ran
+/// against what the audit log says was decided.
+async fn assert_executions_match_decisions(
+    corpus: &[(Value, bool)],
+    executed: &Arc<Mutex<Vec<String>>>,
+    audit_path: &std::path::Path,
+) {
     let executed = executed.lock().expect("execution log").clone();
-    let content = tokio::fs::read_to_string(&audit_path)
+    let content = tokio::fs::read_to_string(audit_path)
         .await
         .expect("read audit log");
     let entries: Vec<Value> = content
@@ -9046,7 +9055,7 @@ async fn run_execution_decision_cross_check(
         .map(|l| serde_json::from_str(l).expect("parse audit entry"))
         .collect();
 
-    for (msg, allowed) in &corpus {
+    for (msg, allowed) in corpus {
         let marker = call_marker(msg);
         let marker = marker.as_str();
         let runs = executed.iter().filter(|m| *m == marker).count();
@@ -9105,4 +9114,80 @@ async fn every_upstream_execution_is_backed_by_exactly_one_allow_cross_transport
         vellaveto_http_proxy::proxy::transport_health::TransportHealthTracker::new(5, 1, 300),
     ));
     run_execution_decision_cross_check(state, executed, tmp.path().join("audit.log")).await;
+}
+
+/// A WebSocket upstream that records the marker of every tools/call or
+/// resources/read it executes, then answers.
+async fn start_execution_recording_ws_upstream() -> Option<(String, Arc<Mutex<Vec<String>>>)> {
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let log = executed.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::get(move |ws: axum::extract::ws::WebSocketUpgrade| {
+            let log = log.clone();
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(message)) = socket.recv().await {
+                        let axum::extract::ws::Message::Text(text) = message else {
+                            continue;
+                        };
+                        let msg: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+                        if msg["method"] == "tools/call" || msg["method"] == "resources/read" {
+                            log.lock().expect("execution log").push(call_marker(&msg));
+                        }
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": msg.get("id").cloned().unwrap_or(Value::Null),
+                            "result": {"content": [{"type": "text", "text": "done"}]}
+                        });
+                        let _ = socket
+                            .send(axum::extract::ws::Message::Text(reply.to_string().into()))
+                            .await;
+                    }
+                })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    Some((format!("http://{addr}/mcp"), executed))
+}
+
+/// The cross-check over the WebSocket transport.
+#[tokio::test]
+async fn every_upstream_execution_is_backed_by_exactly_one_allow_websocket() {
+    let Some((upstream_url, executed)) = start_execution_recording_ws_upstream().await else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let state = build_test_state(&upstream_url, &tmp);
+    let session_id = state.sessions.get_or_create(None);
+    let Some(proxy_ws_url) = start_proxy_ws_server(state).await else {
+        return;
+    };
+    let request = format!("{proxy_ws_url}?session_id={session_id}")
+        .into_client_request()
+        .expect("ws request");
+    let (mut client_ws, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio_tungstenite::connect_async(request),
+    )
+    .await
+    .expect("websocket connect timeout")
+    .expect("websocket connect");
+
+    let corpus = cross_check_corpus();
+    for (msg, _) in &corpus {
+        client_ws
+            .send(WsMessage::Text(msg.to_string().into()))
+            .await
+            .expect("websocket send");
+        let _ = recv_ws_json(&mut client_ws).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_executions_match_decisions(&corpus, &executed, &tmp.path().join("audit.log")).await;
 }
