@@ -160,6 +160,7 @@ via `log_entry_with_acis` in the relay.
 | Call chain tracking | Y | Y | Y | Y | Y |
 | Audit logging (ACIS) | Y | Y | Y | Y | Y |
 | Signed audit checkpoints (persistent key, periodic + shutdown) | Y | Y | Y | Y | Y |
+| Refuse to start on an unreadable audit log | Y | Y | Y | Y | Y |
 | Rate limiting | — | Y | Y | Y | Y |
 | Output schema validation | Y | Y | Y | Y | Y |
 | Control char validation | Y | Y | Y | Y | Y |

@@ -546,9 +546,14 @@ async fn main() -> Result<()> {
 
     let audit = Arc::new(audit_logger);
 
-    if let Err(e) = audit.initialize_chain().await {
-        tracing::warn!("Failed to initialize audit chain: {}", e);
-    }
+    // SECURITY: Fail-closed, as the stdio proxy (R230-PROXY-1) and the shield
+    // already are. A tampered chain does not fail here (it starts a new segment
+    // and stays detectable); what does is a log that cannot be read or is over
+    // the size cap. Starting anyway left the chain head unseeded and the
+    // sequence counter at 0, so new entries reused sequence numbers.
+    audit.initialize_chain().await.context(
+        "Failed to initialize audit chain — refusing to start with an unreadable audit log",
+    )?;
 
     tracing::info!("Audit log: {}", audit_path.display());
 

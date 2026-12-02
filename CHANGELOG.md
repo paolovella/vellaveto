@@ -89,6 +89,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **The server and the HTTP proxy refuse to start on an unreadable audit log.**
+  `initialize_chain()` fails when the log cannot be read or is over the size cap. A
+  tampered chain does not make it fail: that starts a new chain segment and stays
+  detectable. Both binaries logged a warning and served anyway, with the chain head
+  unseeded and the sequence counter at 0, so new entries reused sequence numbers. The
+  stdio proxy and the shield already refused to start; all four now do.
+  `server_refuses_to_start_with_an_unreadable_audit_log` and
+  `http_proxy_refuses_to_start_with_an_unreadable_audit_log` run the real binaries with a
+  directory where the log should be. On the previous code both were still serving 30
+  seconds later.
 - **An approval no longer outlives the policy it was granted under (Ullr T17).** An
   approval granted under one policy set could be consumed after the policies changed,
   so a human's yes to "delete this under rules X" still authorized the action under
