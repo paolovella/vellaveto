@@ -138,8 +138,9 @@ vellaveto:
     # Redaction level: Off, Low, KeysAndPatterns, High
     # SECURITY: KeysAndPatterns redacts API keys and secret patterns from audit logs.
     redactionLevel: "KeysAndPatterns"
-    # Path for audit logs (relative to /var/lib/vellaveto)
-    logPath: "audit.log"
+    # The audit log is /var/lib/vellaveto/audit.log (the server's --data-dir,
+    # on the data volume). A `logPath` value used to be documented here, but no
+    # template ever rendered it.
 
   # Policies to load (inline or from ConfigMap)
   policies: []

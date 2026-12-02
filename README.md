@@ -429,9 +429,9 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13191 |
+| Rust tests | 13192 |
 | SDK tests | 1060 |
-| Total tests tracked by manifest | 14251 |
+| Total tests tracked by manifest | 14252 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
@@ -729,12 +729,11 @@ are hedged the way they are.
   Until this release only the server had a key at all, and its fallback key changed on every
   restart. The proxies and the shield could not write a checkpoint, so truncation of their
   logs went undetected.
-- **The Helm chart's server writes its audit log to the read-only config mount.** The server
-  writes `audit.log` next to its `--config` file. In the chart that is `/etc/vellaveto`, a
-  read-only ConfigMap mount, while the PVC and the log shipper use `/var/lib/vellaveto/audit.log`.
-  The chart's `vellaveto.audit.logPath` value is not rendered anywhere. For the same reason the
-  checkpoint key cannot be created there and falls back to a per-process key unless
-  `VELLAVETO_SIGNING_KEY` is supplied, for example from a Secret.
+- **The server keeps its state next to its config unless told otherwise.** Without
+  `serve --data-dir`, the audit log, its checkpoint key and the approval store are written
+  beside `--config`. That is the default the Dockerfile's `CMD` still uses. Wherever the
+  config directory is read-only, pass `--data-dir`. The Helm chart, both compose files and
+  the systemd example now do.
 
 ### Maturity
 

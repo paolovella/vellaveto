@@ -100,6 +100,12 @@ enum Commands {
         /// Open the dashboard in the default browser after startup.
         #[arg(long, default_value_t = false)]
         open: bool,
+        /// Directory for the server's state: audit log (and its checkpoints and
+        /// signing key), approval store, and the default tool registry file.
+        /// Defaults to the config file's directory, which is read-only in
+        /// container deployments that mount the config from a ConfigMap.
+        #[arg(long)]
+        data_dir: Option<String>,
     },
     /// One-shot action evaluation
     Evaluate {
@@ -231,7 +237,8 @@ async fn main() -> Result<()> {
             allow_anonymous,
             watch,
             open,
-        } => cmd_serve(port, config, bind, allow_anonymous, watch, open).await,
+            data_dir,
+        } => cmd_serve(port, config, bind, allow_anonymous, watch, open, data_dir).await,
         Commands::Evaluate {
             tool,
             function,
@@ -293,6 +300,7 @@ async fn cmd_serve(
     allow_anonymous: bool,
     watch: bool,
     open_browser: bool,
+    data_dir: Option<String>,
 ) -> Result<()> {
     let policy_config = PolicyConfig::load_file(&config)
         .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
@@ -339,7 +347,18 @@ async fn cmd_serve(
     let config_dir = std::path::Path::new(&config)
         .parent()
         .unwrap_or(std::path::Path::new("."));
-    let audit_path = config_dir.join("audit.log");
+    // Where the server's state lives. Beside the config by default (unchanged);
+    // `--data-dir` moves it, e.g. off a read-only ConfigMap mount.
+    let state_dir = match data_dir {
+        Some(dir) => {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("Failed to create --data-dir {}", dir.display()))?;
+            dir
+        }
+        None => config_dir.to_path_buf(),
+    };
+    let audit_path = state_dir.join("audit.log");
 
     // Checkpoint signing key: VELLAVETO_SIGNING_KEY, else a persistent 0600 key
     // file beside the audit log, else (directory not writable) an ephemeral key
@@ -482,7 +501,7 @@ async fn cmd_serve(
         )
     })?;
 
-    let approval_path = config_dir.join("approvals.jsonl");
+    let approval_path = state_dir.join("approvals.jsonl");
     let approvals = Arc::new(ApprovalStore::new(
         approval_path.clone(),
         std::time::Duration::from_secs(900),
@@ -707,7 +726,7 @@ async fn cmd_serve(
     let tool_registry: Option<Arc<vellaveto_mcp::tool_registry::ToolRegistry>> =
         if policy_config.tool_registry.enabled {
             let registry_path = if policy_config.tool_registry.persistence_path.is_empty() {
-                config_dir.join("tool_registry.jsonl")
+                state_dir.join("tool_registry.jsonl")
             } else {
                 std::path::PathBuf::from(&policy_config.tool_registry.persistence_path)
             };

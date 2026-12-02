@@ -18,6 +18,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The Helm chart's server could not start, and nowhere in it could persist an audit
+  log.**
+  - It passed `--bind "0.0.0.0:<port>"`, but `--bind` takes only an address (the port is
+    `--port`). The server tried to bind `0.0.0.0:<port>:3000` and exited with "Failed to
+    bind to address", which was reproduced with the real binary. The docs' systemd unit had
+    the same bug.
+  - Even started, the server wrote `audit.log`, its checkpoint key and `approvals.jsonl`
+    beside `--config`. In the chart that is the read-only ConfigMap mount, not the PVC
+    the chart persists and the log shipper tails. The `vellaveto.audit.logPath` value was
+    never rendered.
+
+  New `serve --data-dir <DIR>` puts the server's state in `DIR`; the default is unchanged
+  (the config's directory). The chart, the systemd example and both compose files pass
+  it.
+  - Both compose services had read-only root filesystems with their state off the volume.
+  - The compose HTTP proxy service also never passed the required `--upstream`, so it
+    could not start. It now takes `VELLAVETO_UPSTREAM_URL`, defaulting to a placeholder.
+
+  Tests and checks:
+  - `server_writes_its_state_to_data_dir` runs the real binary and checks where the
+    files land. It fails when the flag is ignored.
+  - `scripts/check-helm-secure-defaults.sh` now asserts `--data-dir` and an address-only
+    `--bind` in both the Deployment and StatefulSet renders.
+
+  The chart itself was not rendered locally, because Helm could not be installed in this
+  environment; the "Helm Chart" CI job runs `helm lint` and that script.
+
 - **SDK methods that could not parse a real server's responses.** Found by running each SDK
   against `vellaveto serve --config examples/default.toml` (see Added):
   - Go `Simulate` and `BatchEvaluate` failed to decode every `Deny` and `RequireApproval`

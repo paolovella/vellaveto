@@ -52,8 +52,16 @@ spec:
             - serve
             - --config
             - /etc/vellaveto/config.toml
+            # Address and port are separate flags. Passing address and port joined
+            # in --bind made the server fail to bind and exit at startup.
             - --bind
-            - "0.0.0.0:{{ .Values.service.port }}"
+            - "0.0.0.0"
+            - --port
+            - "{{ .Values.service.port }}"
+            # State (audit log, its checkpoint key, approvals) on the data volume,
+            # not beside the config, which is a read-only ConfigMap mount.
+            - --data-dir
+            - /var/lib/vellaveto
           env:
             - name: RUST_LOG
               value: {{ .Values.vellaveto.logLevel }}

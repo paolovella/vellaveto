@@ -10,6 +10,9 @@
 #
 # Environment variables:
 #   VELLAVETO_API_KEY    — API key for authenticated endpoints (required)
+#   VELLAVETO_UPSTREAM_URL — MCP server the reverse proxy forwards to
+#                          (default http://mcp-server:8000/mcp, a placeholder:
+#                          until it points at a real server, proxied calls fail)
 #   VELLAVETO_CONFIG     — Path to config file (default: /etc/vellaveto/config.toml)
 #
 # Ports:
@@ -20,6 +23,11 @@ services:
   vellaveto:
     build: .
     image: ghcr.io/paolovella/vellaveto:${VELLAVETO_VERSION:-latest}
+    # The root filesystem is read-only and the config is mounted read-only, so
+    # the server's state (audit log, its checkpoint key, approvals) goes on the
+    # audit volume. Without --data-dir it was written beside the config, where
+    # it cannot be.
+    command: ["serve", "--config", "/etc/vellaveto/config.toml", "--bind", "0.0.0.0", "--data-dir", "/var/log/vellaveto"]
     ports:
       - "3000:3000"
     environment:
@@ -58,7 +66,10 @@ services:
     build: .
     image: ghcr.io/paolovella/vellaveto:${VELLAVETO_VERSION:-latest}
     entrypoint: ["vellaveto-http-proxy"]
-    command: ["--config", "/etc/vellaveto/config.toml", "--listen", "0.0.0.0:3001"]
+    # Audit log on the audit volume: the default ("audit.log" in the working
+    # directory) is on the read-only root filesystem.
+    # --upstream is required; without it the proxy exited at startup.
+    command: ["--config", "/etc/vellaveto/config.toml", "--listen", "0.0.0.0:3001", "--upstream", "${VELLAVETO_UPSTREAM_URL:-http://mcp-server:8000/mcp}", "--audit-log", "/var/log/vellaveto/proxy-audit.log"]
     ports:
       - "3001:3001"
     environment:
