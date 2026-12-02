@@ -167,7 +167,7 @@ via `log_entry_with_acis` in the relay.
 | Schema poisoning across sessions (`[schema_poisoning]`) | Y | Y | Y | Y | Y |
 | Tool drift (`governance.block_tool_drift`) | Y | Y | Y | Y | Y |
 | Circuit breaker — check before forwarding (`[circuit_breaker]`) | Y | Y | Y | Y | Y |
-| Circuit breaker — record call outcome (`tools/call`) | Y | Y | Y | Y | Y |
+| Circuit breaker — record call outcome (`tools/call`, `resources/read`) | Y | Y | Y | Y | Y |
 | Shadow agent detection (`[shadow_agent]`) | Y | — | — | — | — |
 | Confused deputy (`[deputy]`) | Y | — | — | — | — |
 | Sampling detection (`[sampling_detection]`) | Y | — | — | — | — |
@@ -234,10 +234,10 @@ alike, though:
 - *The circuit breaker* was checked before forwarding but no outcome was ever
   recorded, so it could not open. An upstream reply with a JSON-RPC `error`, a
   transport failure or a non-success status now counts as a failure, as on
-  stdio. The record is keyed by tool name, so it covers `tools/call`. The
-  `resources/read` check on these transports is keyed by URI and nothing
-  records under that key, so it still never opens on its own; stdio keys both
-  as `resources/read`. The outcome row is therefore `tools/call` only off stdio.
+  stdio. `tools/call` is keyed by tool name. `resources/read` was checked
+  per URI with nothing recorded under that key, so it could not open; every
+  transport now keys it as the constant `resources/read`, as stdio did, which
+  also keeps a client from growing the breaker's map with arbitrary URIs.
 - *Shadow agent, deputy, sampling detection and step-up auth* have a
   `ProxyState` field that nothing on these transports reads. They are left
   unbuilt, and the binary logs a `SECURITY:` warning at startup when config

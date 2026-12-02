@@ -2022,6 +2022,11 @@ pub(super) fn protocol_rate_limit_security_context(source: &'static str) -> Runt
     })
 }
 
+/// Circuit-breaker key for `resources/read`, shared by the check and the
+/// outcome record. The same constant key stdio uses: one key, not one per URI,
+/// so a client cannot grow the breaker's map with arbitrary URIs.
+pub(super) const RESOURCES_READ_BREAKER_KEY: &str = "resources/read";
+
 /// Record a forwarded tool call's outcome on the circuit breaker.
 ///
 /// The HTTP, WebSocket and gRPC paths checked the breaker (`can_proceed`) but

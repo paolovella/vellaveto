@@ -2580,7 +2580,10 @@ async fn relay_client_to_upstream(
                         // Parity with HTTP handler (handlers.rs:1668) — prevent resource reads
                         // from hammering a failing upstream server.
                         if let Some(ref circuit_breaker) = state.circuit_breaker {
-                            if let Err(reason) = circuit_breaker.can_proceed(uri) {
+                            // Keyed as stdio keys it, so recorded outcomes reach this check.
+                            if let Err(reason) = circuit_breaker
+                                .can_proceed(super::helpers::RESOURCES_READ_BREAKER_KEY)
+                            {
                                 tracing::warn!(
                                     "SECURITY: WS circuit breaker open for resource '{}' in session {}: {}",
                                     uri,
@@ -3011,6 +3014,15 @@ async fn relay_client_to_upstream(
                                 } else {
                                     text.to_string()
                                 };
+                                // Track the read so the reply's outcome reaches the breaker.
+                                if state.circuit_breaker.is_some() {
+                                    track_pending_tool_call(
+                                        &state.sessions,
+                                        &session_id,
+                                        id,
+                                        super::helpers::RESOURCES_READ_BREAKER_KEY,
+                                    );
+                                }
                                 if let Err(e) = send_text_to_upstream(
                                     &upstream_sink,
                                     &in_flight_client_requests,

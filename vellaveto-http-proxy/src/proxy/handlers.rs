@@ -3196,7 +3196,10 @@ pub async fn handle_mcp_post(
             // Mirror ToolCall circuit breaker pattern to prevent resource reads from
             // hammering a failing upstream server.
             if let Some(ref circuit_breaker) = state.circuit_breaker {
-                if let Err(reason) = circuit_breaker.can_proceed(uri.as_str()) {
+                // Keyed as stdio keys it, so recorded outcomes reach this check.
+                if let Err(reason) =
+                    circuit_breaker.can_proceed(super::helpers::RESOURCES_READ_BREAKER_KEY)
+                {
                     tracing::warn!(
                         "SECURITY: Circuit breaker open for resource '{}' in session {}: {}",
                         uri,
@@ -3627,6 +3630,18 @@ pub async fn handle_mcp_post(
                             )
                         }
                     };
+                    // Track the read so the reply's outcome reaches the breaker.
+                    let resource_read_id = msg.get("id").cloned();
+                    if state.circuit_breaker.is_some() {
+                        if let Some(ref id) = resource_read_id {
+                            track_pending_tool_call(
+                                &state.sessions,
+                                &session_id,
+                                id,
+                                super::helpers::RESOURCES_READ_BREAKER_KEY,
+                            );
+                        }
+                    }
                     let (up_tp, up_ts) =
                         trace_propagation::build_upstream_headers(&vellaveto_trace_ctx, "allow");
                     let response = forward_to_upstream(
@@ -3641,6 +3656,18 @@ pub async fn handle_mcp_post(
                         .with_client_padding(client_accepts_padding),
                     )
                     .await;
+                    // A reply the upstream path parsed has already recorded its
+                    // outcome; anything still tracked after a non-success status
+                    // never produced a usable reply.
+                    if !response.status().is_success() {
+                        if let Some(tool) = super::call_chain::take_tracked_tool_call(
+                            &state.sessions,
+                            &session_id,
+                            resource_read_id.as_ref(),
+                        ) {
+                            super::helpers::record_circuit_outcome(&state, &tool, true);
+                        }
+                    }
                     let response = attach_session_header(response, &session_id);
                     attach_trace_header(response, trace)
                 }

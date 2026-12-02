@@ -429,9 +429,9 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13184 |
+| Rust tests | 13191 |
 | SDK tests | 1060 |
-| Total tests tracked by manifest | 14244 |
+| Total tests tracked by manifest | 14251 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
@@ -689,10 +689,12 @@ are hedged the way they are.
   Until this release that proxy built *none* of its config-gated detectors, including the
   circuit breaker and schema poisoning, which it now does; see
   [`BOUNDARY_INVENTORY.md`](docs/BOUNDARY_INVENTORY.md) §7.
-- **Off stdio, the circuit breaker opens on `tools/call` failures only.** HTTP, WebSocket
-  and gRPC record outcomes per tool name, but their `resources/read` check is keyed by URI
-  and nothing records an outcome under that key, so it never opens on its own. stdio keys
-  both the check and the record as `resources/read`, so it does.
+- **The circuit breaker treats all resource reads as one.** Every transport keys
+  `resources/read` as a single breaker, as stdio always did, so failures reading one
+  resource can open the breaker for all of them. Per-URI keys would let a client grow the
+  breaker's map with arbitrary URIs. Until this release HTTP, WebSocket and gRPC checked
+  per URI but recorded nothing under that key, so for resource reads the breaker never
+  opened at all.
 - **Approvals are bound to the policy set, which has operational costs.** An approval
   records the digest of the policies it was requested under, and consumption refuses
   it once they differ (`vellaveto_canonical::policy_set_digest`, checked in the

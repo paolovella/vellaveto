@@ -89,6 +89,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **The circuit breaker now opens for resource reads on HTTP, WebSocket and gRPC.**
+  Their `resources/read` check was keyed by URI, but no outcome was ever recorded under
+  that key, so the breaker could not open for reads. All three now key it as the constant
+  `resources/read`, as stdio did, and record each read's outcome the way `tools/call` is
+  recorded. A constant key also stops a client from growing the breaker's map with
+  arbitrary URIs. Tests on each transport (HTTP JSON, SSE, WebSocket, gRPC) each pair
+  with a no-breaker control, and each is shown failing with its key or tracking reverted.
 - **The server and the HTTP proxy refuse to start on an unreadable audit log.**
   `initialize_chain()` fails when the log cannot be read or is over the size cap. A
   tampered chain does not make it fail: that starts a new chain segment and stays

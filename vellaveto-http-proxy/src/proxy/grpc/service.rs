@@ -2602,7 +2602,10 @@ impl McpGrpcService {
         // Parity with HTTP handler (handlers.rs:1668) — prevent resource reads from
         // hammering a failing upstream server.
         if let Some(ref circuit_breaker) = self.state.circuit_breaker {
-            if let Err(reason) = circuit_breaker.can_proceed(uri) {
+            // Keyed as stdio keys it, so recorded outcomes reach this check.
+            if let Err(reason) =
+                circuit_breaker.can_proceed(crate::proxy::helpers::RESOURCES_READ_BREAKER_KEY)
+            {
                 tracing::warn!(
                     "SECURITY: gRPC circuit breaker open for resource '{}' in session {}: {}",
                     uri,
@@ -2918,8 +2921,13 @@ impl McpGrpcService {
                     }
                 }
 
-                self.forward_and_scan(proto_req, json_req, session_id, None)
-                    .await
+                self.forward_and_scan(
+                    proto_req,
+                    json_req,
+                    session_id,
+                    Some(crate::proxy::helpers::RESOURCES_READ_BREAKER_KEY),
+                )
+                .await
             }
             Verdict::Deny { reason } => {
                 let acis_envelope = build_acis_envelope_with_security_context(

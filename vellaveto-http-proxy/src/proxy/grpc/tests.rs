@@ -4610,6 +4610,19 @@ async fn test_grpc_schema_swap_across_sessions_passes_without_the_tracker() {
 /// enabled breaker never opened. The upstream fails every tools/call; with a
 /// failure threshold of 2 the third call must not reach it.
 async fn grpc_three_failing_calls(with_breaker: bool) -> Option<(bool, usize)> {
+    grpc_three_failing(
+        with_breaker,
+        "tools/call",
+        json!({"name": "read_file", "arguments": {"path": "/tmp/cb-test"}}),
+    )
+    .await
+}
+
+async fn grpc_three_failing(
+    with_breaker: bool,
+    method: &str,
+    params: Value,
+) -> Option<(bool, usize)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -4636,14 +4649,24 @@ async fn grpc_three_failing_calls(with_breaker: bool) -> Option<(bool, usize)> {
 
     let mut state = make_test_state();
     state.upstream_url = format!("http://{addr}/mcp");
-    let policies = vec![vellaveto_types::Policy {
-        id: "read_file:*".to_string(),
-        name: "Allow read_file".to_string(),
-        policy_type: vellaveto_types::PolicyType::Allow,
-        priority: 100,
-        path_rules: None,
-        network_rules: None,
-    }];
+    let policies = vec![
+        vellaveto_types::Policy {
+            id: "read_file:*".to_string(),
+            name: "Allow read_file".to_string(),
+            policy_type: vellaveto_types::PolicyType::Allow,
+            priority: 100,
+            path_rules: None,
+            network_rules: None,
+        },
+        vellaveto_types::Policy {
+            id: "resources:read".to_string(),
+            name: "Allow resource reads".to_string(),
+            policy_type: vellaveto_types::PolicyType::Allow,
+            priority: 100,
+            path_rules: None,
+            network_rules: None,
+        },
+    ];
     state.engine =
         Arc::new(vellaveto_engine::PolicyEngine::with_policies(false, &policies).expect("compile"));
     state.policies = Arc::new(policies);
@@ -4661,14 +4684,8 @@ async fn grpc_three_failing_calls(with_breaker: bool) -> Option<(bool, usize)> {
         let mut request = TonicRequest::new(JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id_oneof: Some(json_rpc_request::IdOneof::IdInt(id)),
-            method: "tools/call".to_string(),
-            params: Some(
-                json_to_prost_struct(
-                    &json!({"name": "read_file", "arguments": {"path": "/tmp/cb-test"}}),
-                    0,
-                )
-                .expect("params"),
-            ),
+            method: method.to_string(),
+            params: Some(json_to_prost_struct(&params, 0).expect("params")),
         });
         request.metadata_mut().insert(
             interceptors::METADATA_MCP_SESSION_ID,
@@ -4699,6 +4716,28 @@ async fn test_grpc_circuit_breaker_opens_after_upstream_failures() {
 #[tokio::test]
 async fn test_grpc_failing_calls_all_forwarded_without_a_breaker() {
     let Some((denied, executed)) = grpc_three_failing_calls(false).await else {
+        return;
+    };
+    assert_eq!(executed, 3);
+    assert!(!denied);
+}
+
+/// resources/read: keyed by URI with nothing recorded under that key, the
+/// breaker never opened for resource reads on gRPC. Now the constant key.
+#[tokio::test]
+async fn test_grpc_circuit_breaker_opens_after_resource_read_failures() {
+    let read = json!({"uri": "file:///tmp/breaker-resource"});
+    let Some((denied, executed)) = grpc_three_failing(true, "resources/read", read).await else {
+        return;
+    };
+    assert_eq!(executed, 2, "the open breaker let the third read through");
+    assert!(denied, "the third read was not refused by the breaker");
+}
+
+#[tokio::test]
+async fn test_grpc_failing_resource_reads_all_forwarded_without_a_breaker() {
+    let read = json!({"uri": "file:///tmp/breaker-resource"});
+    let Some((denied, executed)) = grpc_three_failing(false, "resources/read", read).await else {
         return;
     };
     assert_eq!(executed, 3);

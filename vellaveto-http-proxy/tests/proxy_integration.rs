@@ -9535,7 +9535,13 @@ fn failing_reply(id: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "tool failed"}})
 }
 
-/// An HTTP upstream whose tools/call always fails, replying as JSON or SSE,
+/// A resources/read the test policy allows (`resources:read`).
+fn read_resource_call(id: u64) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "resources/read",
+           "params": {"uri": "file:///tmp/breaker-resource"}})
+}
+
+/// An HTTP upstream whose tools/call and resources/read always fail, replying as JSON or SSE,
 /// and which counts the calls it receives.
 async fn start_failing_upstream(sse: bool) -> Option<(String, Arc<AtomicUsize>)> {
     let executed = Arc::new(AtomicUsize::new(0));
@@ -9547,7 +9553,7 @@ async fn start_failing_upstream(sse: bool) -> Option<(String, Arc<AtomicUsize>)>
             async move {
                 let msg: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
                 let id = msg.get("id").cloned().unwrap_or(Value::Null);
-                let reply = if msg["method"] == "tools/call" {
+                let reply = if msg["method"] == "tools/call" || msg["method"] == "resources/read" {
                     ex.fetch_add(1, Ordering::SeqCst);
                     failing_reply(id)
                 } else {
@@ -9581,6 +9587,14 @@ async fn http_three_failing_calls(
     cb: Option<Arc<vellaveto_engine::circuit_breaker::CircuitBreakerManager>>,
     sse: bool,
 ) -> Option<(usize, Vec<Value>)> {
+    http_three_failing(cb, sse, read_file_call).await
+}
+
+async fn http_three_failing(
+    cb: Option<Arc<vellaveto_engine::circuit_breaker::CircuitBreakerManager>>,
+    sse: bool,
+    call: fn(u64) -> Value,
+) -> Option<(usize, Vec<Value>)> {
     let (upstream, executed) = start_failing_upstream(sse).await?;
     let tmp = TempDir::new().unwrap();
     let mut state = build_test_state(&upstream, &tmp);
@@ -9612,10 +9626,10 @@ async fn http_three_failing_calls(
             sid
         }
     };
-    let sid = send(None, read_file_call(1)).await;
+    let sid = send(None, call(1)).await;
     assert!(!sid.is_empty(), "no session");
-    send(Some(sid.clone()), read_file_call(2)).await;
-    send(Some(sid), read_file_call(3)).await;
+    send(Some(sid.clone()), call(2)).await;
+    send(Some(sid), call(3)).await;
 
     let entries: Vec<Value> = tokio::fs::read_to_string(tmp.path().join("audit.log"))
         .await
@@ -9676,12 +9690,13 @@ async fn start_failing_ws_upstream() -> Option<(String, Arc<AtomicUsize>)> {
                         };
                         let msg: Value = serde_json::from_str(&text).unwrap_or(json!({}));
                         let id = msg.get("id").cloned().unwrap_or(Value::Null);
-                        let reply = if msg["method"] == "tools/call" {
-                            ex.fetch_add(1, Ordering::SeqCst);
-                            failing_reply(id)
-                        } else {
-                            json!({"jsonrpc": "2.0", "id": id, "result": {}})
-                        };
+                        let reply =
+                            if msg["method"] == "tools/call" || msg["method"] == "resources/read" {
+                                ex.fetch_add(1, Ordering::SeqCst);
+                                failing_reply(id)
+                            } else {
+                                json!({"jsonrpc": "2.0", "id": id, "result": {}})
+                            };
                         let _ = socket
                             .send(axum::extract::ws::Message::Text(reply.to_string().into()))
                             .await;
@@ -9702,18 +9717,20 @@ async fn start_failing_ws_upstream() -> Option<(String, Arc<AtomicUsize>)> {
 async fn ws_three_failing_calls(
     cb: Option<Arc<vellaveto_engine::circuit_breaker::CircuitBreakerManager>>,
 ) -> Option<usize> {
+    ws_three_failing(cb, read_file_call).await
+}
+
+async fn ws_three_failing(
+    cb: Option<Arc<vellaveto_engine::circuit_breaker::CircuitBreakerManager>>,
+    call: fn(u64) -> Value,
+) -> Option<usize> {
     let (upstream, executed) = start_failing_ws_upstream().await?;
     let tmp = TempDir::new().unwrap();
     let mut state = build_test_state(&upstream, &tmp);
     state.circuit_breaker = cb;
     let sid = state.sessions.get_or_create(None);
     let proxy_ws_url = start_proxy_ws_server(state).await?;
-    ws_session_send(
-        &proxy_ws_url,
-        &sid,
-        &[read_file_call(1), read_file_call(2), read_file_call(3)],
-    )
-    .await;
+    ws_session_send(&proxy_ws_url, &sid, &[call(1), call(2), call(3)]).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     Some(executed.load(Ordering::SeqCst))
 }
@@ -9729,6 +9746,57 @@ async fn websocket_circuit_breaker_opens_after_upstream_failures() {
 #[tokio::test]
 async fn websocket_failing_calls_all_forwarded_without_a_breaker() {
     let Some(executed) = ws_three_failing_calls(None).await else {
+        return;
+    };
+    assert_eq!(executed, 3);
+}
+
+// resources/read: the check was keyed by URI and nothing recorded under that
+// key off stdio, so the breaker never opened for resource reads. Both now use
+// the constant key stdio uses.
+
+#[tokio::test]
+async fn http_circuit_breaker_opens_after_resource_read_failures() {
+    let Some((executed, entries)) =
+        http_three_failing(Some(breaker()), false, read_resource_call).await
+    else {
+        return;
+    };
+    assert_eq!(executed, 2, "the open breaker let the third read through");
+    assert!(
+        has_event(&entries, "circuit_breaker_rejected"),
+        "{entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn http_circuit_breaker_opens_after_resource_read_failures_over_sse() {
+    let Some((executed, _)) = http_three_failing(Some(breaker()), true, read_resource_call).await
+    else {
+        return;
+    };
+    assert_eq!(executed, 2, "the open breaker let the third read through");
+}
+
+#[tokio::test]
+async fn http_failing_resource_reads_all_forwarded_without_a_breaker() {
+    let Some((executed, _)) = http_three_failing(None, false, read_resource_call).await else {
+        return;
+    };
+    assert_eq!(executed, 3);
+}
+
+#[tokio::test]
+async fn websocket_circuit_breaker_opens_after_resource_read_failures() {
+    let Some(executed) = ws_three_failing(Some(breaker()), read_resource_call).await else {
+        return;
+    };
+    assert_eq!(executed, 2, "the open breaker let the third read through");
+}
+
+#[tokio::test]
+async fn websocket_failing_resource_reads_all_forwarded_without_a_breaker() {
+    let Some(executed) = ws_three_failing(None, read_resource_call).await else {
         return;
     };
     assert_eq!(executed, 3);
