@@ -116,6 +116,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Correction: shadow-agent detection and confused-deputy validation enforce nothing.**
+  The `ff1681a` entry below says both have "enforcement on stdio only", and
+  `BOUNDARY_INVENTORY.md` §7 marked stdio `Y`. That was wrong.
+  - Both checks run against a registry: known agent fingerprints, and delegations. The only
+    thing that fills either registry is the server's API (`POST /api/shadow-agents`,
+    `POST /api/deputies`), and the server never checks requests against them.
+  - The stdio relay runs both checks against its own registries, which nothing fills.
+    `detect_shadow` passes any agent it has not seen, and `validate_action_binding` passes a
+    session with no delegation, so neither check can fire.
+  - `shadow_agent.min_trust_level` is validated and never read.
+  - `BOUNDARY_INVENTORY` also listed a `/api/shadow-agents/verify` route that does not
+    exist. `THREAT_MODEL` called both enforced at runtime, and the `fortress` preset row
+    listed shadow agent detection as a protection.
+
+  The rows, README Limitations and Roadmap, threat model and preset row are corrected. The
+  server now logs a `SECURITY:` warning at startup when either section is enabled.
+  Seeding both registries from the policy config, so the checks can fire, is the follow-up.
 - **The circuit breaker now opens for resource reads on HTTP, WebSocket and gRPC.**
   Their `resources/read` check was keyed by URI, but no outcome was ever recorded under
   that key, so the breaker could not open for reads. All three now key it as the constant

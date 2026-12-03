@@ -881,6 +881,22 @@ async fn cmd_serve(
         (None, None, None, None)
     };
 
+    // The server fills these registries through its API (/api/shadow-agents,
+    // /api/deputies) but never checks requests against them, so enabling either
+    // section must not read as protection.
+    for (section, enabled) in [
+        ("shadow_agent", policy_config.shadow_agent.enabled),
+        ("deputy", policy_config.deputy.enabled),
+    ] {
+        if enabled {
+            tracing::warn!(
+                "SECURITY: [{section}] is enabled, but the server does not check requests \
+                 against what its API registers; it is not enforced here. See the README \
+                 Limitations"
+            );
+        }
+    }
+
     let state = AppState {
         policy_state: Arc::new(ArcSwap::from_pointee(vellaveto_server::PolicySnapshot {
             engine,

@@ -165,7 +165,7 @@ vellaveto-proxy --protect vault -- ./my-server
 | Level | Default | What it blocks | For whom |
 |-------|---------|----------------|----------|
 | `shield` | Allow | Credentials, SANDWORM (AI config injection), exfil domains, git hooks, system files, dangerous commands, injection, DLP | Anyone — just works |
-| `fortress` | Allow | Shield + package config tampering, privilege escalation approval, memory poisoning detection, shadow agent detection | Developers who want more |
+| `fortress` | Allow | Shield + package config tampering, privilege escalation approval, memory poisoning detection, shadow agent detection (enabled, but enforces nothing yet; see Limitations) | Developers who want more |
 | `vault` | **Deny** | Everything not explicitly allowed; source reads + git reads allowed, writes require approval | Maximum security |
 
 <p align="center">
@@ -681,13 +681,21 @@ are hedged the way they are.
 - **DPoP is scoped to the HTTP proxy's OAuth path**, not every transport.
 - **A2A Agent Card signature enforcement runs on the A2A listener only.** The stdio relay
   does not verify cards, and the `a2a` feature is off by default.
-- **Shadow agent, confused-deputy and sampling detection run on stdio only.**
-  `vellaveto-http-proxy` (HTTP, WebSocket, gRPC, SSE) has no code that consumes them, so it
-  does not build them, and it logs a `SECURITY:` warning at startup if config enables one.
-  The `[step_up_auth]` tracker is used only by the server's `/api/auth-level` routes;
-  policy conditions on an `auth_level` identity claim are evaluated on every transport.
-  Until this release that proxy built *none* of its config-gated detectors, including the
-  circuit breaker and schema poisoning, which it now does; see
+- **Shadow-agent detection and confused-deputy validation enforce nothing, in any binary.**
+  Each needs a registry: known agent fingerprints, and delegations. The only way to fill
+  either registry is the server's API (`POST /api/shadow-agents`, `POST /api/deputies`), and
+  the server never checks requests against what was registered. The stdio relay does run
+  both checks, but against its own registries, which nothing fills, so they always pass.
+  `shadow_agent.min_trust_level` is validated and never enforced. An earlier version of this
+  entry said both "run on stdio"; that was wrong. Seeding both registries from the policy
+  config is in progress.
+- **Sampling detection runs on stdio only.** `vellaveto-http-proxy` (HTTP, WebSocket,
+  gRPC, SSE) does not consult `[sampling_detection]`, and logs a `SECURITY:` warning at
+  startup if config enables it.
+- **The `[step_up_auth]` tracker is used only by the server's `/api/auth-level` routes.**
+  Policy conditions on an `auth_level` identity claim are evaluated on every transport.
+  Until this release the HTTP proxy built *none* of its config-gated detectors, including
+  the circuit breaker and schema poisoning, which it now does; see
   [`BOUNDARY_INVENTORY.md`](docs/BOUNDARY_INVENTORY.md) §7.
 - **The circuit breaker treats all resource reads as one.** Every transport keys
   `resources/read` as a single breaker, as stdio always did, so failures reading one
@@ -764,9 +772,10 @@ default** (see [Limitations](#limitations)), so a stock install detects and forw
 changed is that setting a gate now applies everywhere a tool call is mediated.
 
 Schema poisoning, tool drift and the circuit breaker, which already denied on stdio, now
-run on HTTP, WebSocket and gRPC too; the HTTP proxy had never built them. Shadow-agent,
-deputy and sampling detection are the parity work still open: stdio enforces them, the
-HTTP proxy has no code that does.
+run on HTTP, WebSocket and gRPC too; the HTTP proxy had never built them. Still open:
+sampling detection runs on stdio only. Shadow-agent and deputy detection enforce nothing
+anywhere, because nothing fills the registries the checks run against; seeding them from
+config is the next step.
 
 The remaining ~26 modules are the rest of this item. Per-transport coverage for every
 check is tracked in [docs/BOUNDARY_INVENTORY.md](docs/BOUNDARY_INVENTORY.md) Section 7.

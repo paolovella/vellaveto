@@ -23,7 +23,7 @@ approval gate, and audit hook.
 | `handle_passthrough()` | Unknown methods | Memory poisoning | — | N | N | N | `log_entry_with_acis` |
 | `handle_child_response()` | Server responses | — | — | Y | Y | N | `log_entry_with_acis` |
 | `handle_tools_list_response()` | `tools/list` response | — | — | N | Y (schema) | N | `log_entry_with_acis` |
-| `handle_agent_message()` | JSON-RPC routing | Shadow agent FP | — | N | Y | Y | `log_entry_with_acis` |
+| `handle_agent_message()` | JSON-RPC routing | Shadow agent FP (no registry source; never fires) | — | N | Y | Y | `log_entry_with_acis` |
 | Batch rejection | JSON-RPC batch | — | — | N | N | N | `log_entry_with_acis` |
 
 **Session identity:** Per-relay UUID (`RelayState.session_id`), agent identity
@@ -112,7 +112,6 @@ stateless per request; protocol session headers are not assumed.
 | `schema_lineage.rs` | `/api/schemas/{id}/lineage` | POST | Add lineage | `log_entry_with_acis` |
 | `billing.rs` | `/api/webhooks/stripe` | POST | Stripe webhook | `log_entry_with_acis` |
 | `shadow_agent.rs` | `/api/shadow-agents` | POST | Register agent FP | `log_entry_with_acis` |
-| `shadow_agent.rs` | `/api/shadow-agents/verify` | POST | Verify agent FP | `log_entry_with_acis` |
 | `main.rs` | `/api/evaluate` | POST | Policy evaluation | `log_entry_with_acis` |
 
 ### Read-Only Routes (no state mutation)
@@ -168,8 +167,8 @@ via `log_entry_with_acis` in the relay.
 | Tool drift (`governance.block_tool_drift`) | Y | Y | Y | Y | Y |
 | Circuit breaker — check before forwarding (`[circuit_breaker]`) | Y | Y | Y | Y | Y |
 | Circuit breaker — record call outcome (`tools/call`, `resources/read`) | Y | Y | Y | Y | Y |
-| Shadow agent detection (`[shadow_agent]`) | Y | — | — | — | — |
-| Confused deputy (`[deputy]`) | Y | — | — | — | — |
+| Shadow agent detection (`[shadow_agent]`) | — | — | — | — | — |
+| Confused deputy (`[deputy]`) | — | — | — | — | — |
 | Sampling detection (`[sampling_detection]`) | Y | — | — | — | — |
 | Step-up auth tracker (`[step_up_auth]`) | — | — | — | — | — |
 
@@ -238,10 +237,17 @@ alike, though:
   per URI with nothing recorded under that key, so it could not open; every
   transport now keys it as the constant `resources/read`, as stdio did, which
   also keeps a client from growing the breaker's map with arbitrary URIs.
-- *Shadow agent, deputy, sampling detection and step-up auth* have a
-  `ProxyState` field that nothing on these transports reads. They are left
-  unbuilt, and the binary logs a `SECURITY:` warning at startup when config
-  enables one, rather than an "enabled" line for a check that does not run.
+- *Sampling detection and step-up auth* have a `ProxyState` field that
+  nothing on these transports reads. They are left unbuilt, and the binary
+  logs a `SECURITY:` warning at startup when config enables one, rather than
+  an "enabled" line for a check that does not run.
+- *Shadow agent and deputy* enforce nothing on any transport, stdio
+  included. Both need a registry: known fingerprints, and delegations. Only
+  the server's API fills one, and the server never checks requests against
+  it. stdio checks requests against its own registries, which nothing fills,
+  so every check passes. These rows previously said stdio `Y`, which was
+  wrong. (This table also listed a `/api/shadow-agents/verify` route that
+  does not exist.)
   The `[step_up_auth]` tracker is not consumed on stdio either; only the
   server's `/api/auth-level` routes use it. Policy conditions on an
   `auth_level` identity claim are a separate thing: the engine evaluates them

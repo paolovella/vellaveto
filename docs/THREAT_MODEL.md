@@ -258,8 +258,10 @@ require_message_signing = true
 **Risk:** Medium
 
 **Vellaveto Mitigations (enforced at runtime):**
-- Shadow agent detection via fingerprinting
-- Trust level enforcement
+- Shadow agent detection via fingerprinting. **Not enforced yet:** nothing fills the
+  fingerprint registry the check runs against, so it never fires
+- Trust level enforcement. **Not enforced:** `shadow_agent.min_trust_level` is validated
+  but nothing reads it
 - A2A protocol security with message classification and Agent Card validation
 - DID:PLC identity binding with verification tiers
 - Accountability attestations with constant-time key comparison
