@@ -524,13 +524,21 @@ async fn main() -> Result<()> {
     }
 
     // SECURITY (GAP-R60-017): Wire deputy validator for confused deputy prevention (ASI02).
+    // Seeded from [[deputy.delegations]]: nothing else in this process registers
+    // a delegation, so without them the check has nothing to enforce.
     if policy_config.deputy.enabled {
-        let deputy = vellaveto_engine::deputy::DeputyValidator::new(
-            policy_config.deputy.max_delegation_depth,
-        );
+        let deputy = vellaveto_mcp::deputy_config::deputy_from_config(&policy_config.deputy);
+        let declared = policy_config.deputy.delegations.len();
+        if declared == 0 {
+            tracing::warn!(
+                "SECURITY: [deputy] is enabled with no [[deputy.delegations]]; nothing registers a \
+                 delegation in this process, so the check cannot deny anything"
+            );
+        }
         tracing::info!(
-            "Deputy validator: ENABLED (max depth: {})",
-            policy_config.deputy.max_delegation_depth
+            "Deputy validator: ENABLED (max depth: {}, {} configured delegations)",
+            policy_config.deputy.max_delegation_depth,
+            declared
         );
         bridge = bridge.with_deputy(Arc::new(deputy));
     }
@@ -547,13 +555,23 @@ async fn main() -> Result<()> {
     }
 
     // SECURITY (GAP-R60-017): Wire shadow agent detector for rogue agent detection (ASI10).
+    // Seeded from [[shadow_agent.known_agents]]: an unregistered identity is never
+    // a shadow, and nothing else in this process registers one.
     if policy_config.shadow_agent.enabled {
-        let detector = vellaveto_mcp::shadow_agent::ShadowAgentDetector::new(
-            policy_config.shadow_agent.max_known_agents,
+        let detector = vellaveto_mcp::shadow_agent::ShadowAgentDetector::from_config(
+            &policy_config.shadow_agent,
         );
+        let declared = policy_config.shadow_agent.known_agents.len();
+        if declared == 0 {
+            tracing::warn!(
+                "SECURITY: [shadow_agent] is enabled with no [[shadow_agent.known_agents]]; \
+                 nothing registers an agent in this process, so the check cannot deny anything"
+            );
+        }
         tracing::info!(
-            "Shadow agent detector: ENABLED (max known: {})",
-            policy_config.shadow_agent.max_known_agents
+            "Shadow agent detector: ENABLED (max known: {}, {} configured agents)",
+            policy_config.shadow_agent.max_known_agents,
+            declared
         );
         bridge = bridge.with_shadow_agent(Arc::new(detector));
     }

@@ -116,6 +116,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Shadow-agent and deputy checks can now fire on stdio, from registries seeded by
+  config.** Both ran on stdio against registries nothing filled, so neither could deny
+  anything.
+  - New `[[shadow_agent.known_agents]]` (`id` plus at least one of `jwt_sub`, `jwt_iss`,
+    `client_id`) seeds the detector through `ShadowAgentDetector::from_config`.
+  - A registration now constrains only the components it names. Exact equality would
+    have made a config entry reproduce every component a transport extracts.
+  - New `[[deputy.delegations]]` (`from`, `to`, `allowed_tools` as globs) seeds the
+    validator through `deputy_config::deputy_from_config`. A configured delegate may call
+    only its allowed tools in every session, and a delegation registered for a session
+    still takes precedence. The configured delegations are stored in the validator's
+    `delegation_rules` map, which was written and never read.
+  - Config validation bounds both lists and refuses: entries with no fingerprint
+    component, duplicate ids or delegates, `from == to`, empty `allowed_tools`,
+    delegations when `max_delegation_depth = 0`, and control or format characters.
+  - The stdio proxy warns at startup when either section is enabled with no entries.
+  - On stdio the fingerprint is self-reported (`_meta`), so this catches only a naive
+    impostor.
+  - HTTP, WebSocket and gRPC do not run either check yet.
+
+  Tests:
+  - `stdio_shadow_agent_seeded_from_config_*` and `stdio_deputy_seeded_from_config_*` run
+    the real binary under an allow-all policy. Each fails with its seeding removed.
+  - Unit tests cover the matching rule, static delegations (including glob tools and
+    session precedence) and config validation.
+
+  Also:
+  - `examples/phase2-threat-detection.toml` did not load: `max_agents`, `max_schemas` and
+    `scan_sensitive` are not fields. It is fixed, and `example_configs_all_load` now loads
+    every top-level example.
+  - The example's `shadow_agent_check`, `schema_poisoning_check` and `circuit_breaker`
+    policy conditions are no-ops in the engine, which warns at load. The example now says
+    so.
+  - Five more config fields that nothing reads are marked as such, and the cookbook's
+    description of shadow-agent detection is corrected.
 - **Sampling detection now runs on HTTP, WebSocket and gRPC.** `[sampling_detection]`
   covers the model allowlist, prompt length, per-session rate and sensitive content. It
   ran on stdio only: the HTTP proxy never built a `SamplingDetector`.

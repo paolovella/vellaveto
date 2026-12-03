@@ -165,7 +165,7 @@ vellaveto-proxy --protect vault -- ./my-server
 | Level | Default | What it blocks | For whom |
 |-------|---------|----------------|----------|
 | `shield` | Allow | Credentials, SANDWORM (AI config injection), exfil domains, git hooks, system files, dangerous commands, injection, DLP | Anyone — just works |
-| `fortress` | Allow | Shield + package config tampering, privilege escalation approval, memory poisoning detection, shadow agent detection (enabled, but enforces nothing yet; see Limitations) | Developers who want more |
+| `fortress` | Allow | Shield + package config tampering, privilege escalation approval, memory poisoning detection, shadow agent detection (enabled, but needs `[[shadow_agent.known_agents]]` entries to enforce anything; see Limitations) | Developers who want more |
 | `vault` | **Deny** | Everything not explicitly allowed; source reads + git reads allowed, writes require approval | Maximum security |
 
 <p align="center">
@@ -429,9 +429,9 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13198 |
+| Rust tests | 13213 |
 | SDK tests | 1060 |
-| Total tests tracked by manifest | 14258 |
+| Total tests tracked by manifest | 14273 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
@@ -681,14 +681,23 @@ are hedged the way they are.
 - **DPoP is scoped to the HTTP proxy's OAuth path**, not every transport.
 - **A2A Agent Card signature enforcement runs on the A2A listener only.** The stdio relay
   does not verify cards, and the `a2a` feature is off by default.
-- **Shadow-agent detection and confused-deputy validation enforce nothing, in any binary.**
-  Each needs a registry: known agent fingerprints, and delegations. The only way to fill
-  either registry is the server's API (`POST /api/shadow-agents`, `POST /api/deputies`), and
-  the server never checks requests against what was registered. The stdio relay does run
-  both checks, but against its own registries, which nothing fills, so they always pass.
-  `shadow_agent.min_trust_level` is validated and never enforced. An earlier version of this
-  entry said both "run on stdio"; that was wrong. Seeding both registries from the policy
-  config is in progress.
+- **Shadow-agent detection and confused-deputy validation work on stdio only, and only
+  with configured entries.** Each needs a registry: known agent fingerprints, and
+  delegations.
+  - **stdio** fills them from `[[shadow_agent.known_agents]]` and `[[deputy.delegations]]`.
+    Enabling either section without entries still enforces nothing, and the proxy warns at
+    startup.
+  - **Fingerprints on stdio are self-reported.** They come from the request's own `_meta`,
+    so only a naive impostor is caught.
+  - **HTTP, WebSocket and gRPC do not run these checks yet.**
+  - **The server** fills both registries through its API (`POST /api/shadow-agents`,
+    `POST /api/deputies`) but never checks requests against them.
+  - **Never-read config fields.** `shadow_agent.min_trust_level`, `fingerprint_components`,
+    `trust_decay_hours`, `deputy.require_explicit_delegation` and `non_delegatable_tools`
+    are validated but never read.
+  - **Correction.** Before this release nothing filled the stdio registries either, so
+    neither check could deny anything anywhere; an earlier version of this entry said both
+    "run on stdio".
 - **The `[step_up_auth]` tracker is used only by the server's `/api/auth-level` routes.**
   Policy conditions on an `auth_level` identity claim are evaluated on every transport.
   Until this release the HTTP proxy built *none* of its config-gated detectors, including
@@ -770,9 +779,8 @@ changed is that setting a gate now applies everywhere a tool call is mediated.
 
 Schema poisoning, tool drift and the circuit breaker, which already denied on stdio, now
 run on HTTP, WebSocket and gRPC too; the HTTP proxy had never built them, and sampling
-detection now runs on all four. Still open: shadow-agent and deputy detection enforce
-nothing anywhere, because nothing fills the registries the checks run against; seeding
-them from config is the next step.
+detection now runs on all four. Still open: shadow-agent and deputy detection run on stdio
+only, from registries seeded by config; HTTP, WebSocket and gRPC do not run them yet.
 
 The remaining ~26 modules are the rest of this item. Per-transport coverage for every
 check is tracked in [docs/BOUNDARY_INVENTORY.md](docs/BOUNDARY_INVENTORY.md) Section 7.

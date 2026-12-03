@@ -31,6 +31,7 @@ pub mod browser_agent_defense;
 pub mod capability;
 pub mod capability_token;
 pub mod data_flow;
+pub mod deputy_config;
 pub mod did_plc;
 #[cfg(feature = "discovery")]
 pub mod discovery;

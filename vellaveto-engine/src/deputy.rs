@@ -229,6 +229,28 @@ impl DeputyValidator {
         rules.insert(id, rule);
     }
 
+    /// Declare a delegation that applies in every session: `to` acts as a
+    /// delegate of `from` and may call only tools matching `allowed_tools`
+    /// (glob patterns). Used for `[[deputy.delegations]]` in the policy config.
+    ///
+    /// Without these, or a delegation registered for the session, there is
+    /// nothing for `validate_action_binding` to enforce. Stored in the rule map,
+    /// keyed by the normalized delegate, which until now nothing read.
+    pub fn add_static_delegation(&self, from: &str, to: &str, allowed_tools: &[String]) {
+        let key = crate::normalize::normalize_full(&to.to_ascii_lowercase());
+        let rule = DelegationRule::new(
+            crate::normalize::normalize_full(&from.to_ascii_lowercase()),
+            key.clone(),
+            allowed_tools
+                .iter()
+                .map(|t| PatternMatcher::compile(t))
+                .collect(),
+            1,
+            None,
+        );
+        self.add_rule(key, rule);
+    }
+
     /// Register a delegation for a session.
     ///
     /// # Arguments
@@ -408,12 +430,11 @@ impl DeputyValidator {
         let ctx = match contexts.get(session_id) {
             Some(c) => c,
             None => {
-                // No delegation context = direct request
-                // This is allowed if no explicit delegation is required
-                return Ok(DeputyValidationBinding {
-                    has_active_delegation: false,
-                    delegation_depth: 0,
-                });
+                // No delegation registered for this session: a configured
+                // delegation for the claimed principal still applies; anyone
+                // else is acting directly.
+                drop(contexts);
+                return self.validate_static_delegation(tool, claimed_principal);
             }
         };
 
@@ -475,6 +496,48 @@ impl DeputyValidator {
     /// with empty claimed_principal, which caused `PrincipalMismatch` for every
     /// session with a `delegated_to` set, making `is_tool_allowed()` always
     /// return `false` in delegation contexts.
+    /// No delegation is registered for the session: apply a configured one.
+    ///
+    /// A principal declared as a delegate may call only its allowed tools; any
+    /// other principal is acting directly and is not constrained here.
+    fn validate_static_delegation(
+        &self,
+        tool: &str,
+        claimed_principal: &str,
+    ) -> Result<DeputyValidationBinding, DeputyError> {
+        let rules = self.delegation_rules.read().map_err(|e| {
+            tracing::error!(
+                "CRITICAL: Deputy RwLock poisoned reading delegation rules: {}",
+                e
+            );
+            DeputyError::InternalError {
+                reason: "RwLock poisoned — failing closed".to_string(),
+            }
+        })?;
+        let principal = crate::normalize::normalize_full(&claimed_principal.to_ascii_lowercase());
+        let Some(rule) = rules.get(&principal) else {
+            return Ok(DeputyValidationBinding {
+                has_active_delegation: false,
+                delegation_depth: 0,
+            });
+        };
+        if let Some(expires) = rule.expires_secs {
+            if Self::now() >= expires {
+                return Err(DeputyError::DelegationExpired);
+            }
+        }
+        let requested_tool_found = rule.allowed_tools.iter().any(|m| m.matches(tool));
+        if !verified_deputy::delegated_tool_allowed(false, requested_tool_found) {
+            return Err(DeputyError::ToolNotInDelegation {
+                tool: tool.to_string(),
+            });
+        }
+        Ok(DeputyValidationBinding {
+            has_active_delegation: true,
+            delegation_depth: 1,
+        })
+    }
+
     pub fn is_tool_allowed(&self, session_id: &str, tool: &str) -> bool {
         let contexts = match self.active_contexts.read() {
             Ok(c) => c,
@@ -869,5 +932,56 @@ mod tests {
             result.is_ok(),
             "Case-insensitive principal match should succeed"
         );
+    }
+
+    // ── Configured (static) delegations ──
+
+    #[test]
+    fn test_static_delegation_limits_the_delegate_to_its_tools() {
+        let validator = DeputyValidator::new(3);
+        validator.add_static_delegation("alice", "Helper-Bot", &["read_file".to_string()]);
+        // No session context: the configured delegation applies to the delegate.
+        let ok = validator
+            .validate_action_binding("s1", "read_file", "helper-bot")
+            .expect("allowed tool");
+        assert!(ok.has_active_delegation);
+        assert!(matches!(
+            validator.validate_action_binding("s1", "delete_file", "helper-bot"),
+            Err(DeputyError::ToolNotInDelegation { .. })
+        ));
+    }
+
+    #[test]
+    fn test_static_delegation_does_not_constrain_other_principals() {
+        let validator = DeputyValidator::new(3);
+        validator.add_static_delegation("alice", "helper-bot", &["read_file".to_string()]);
+        let direct = validator
+            .validate_action_binding("s1", "delete_file", "alice")
+            .expect("direct request");
+        assert!(!direct.has_active_delegation);
+    }
+
+    #[test]
+    fn test_static_delegation_supports_glob_tools() {
+        let validator = DeputyValidator::new(3);
+        validator.add_static_delegation("alice", "helper-bot", &["read_*".to_string()]);
+        assert!(validator
+            .validate_action_binding("s1", "read_config", "helper-bot")
+            .is_ok());
+        assert!(validator
+            .validate_action_binding("s1", "write_config", "helper-bot")
+            .is_err());
+    }
+
+    #[test]
+    fn test_session_delegation_takes_precedence_over_static() {
+        let validator = DeputyValidator::new(3);
+        validator.add_static_delegation("alice", "helper-bot", &["read_file".to_string()]);
+        validator
+            .register_delegation("s1", "carol", "helper-bot", &["write_file".to_string()])
+            .expect("register");
+        assert!(validator
+            .validate_action_binding("s1", "write_file", "helper-bot")
+            .is_ok());
     }
 }

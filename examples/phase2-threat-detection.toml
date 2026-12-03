@@ -31,24 +31,36 @@ half_open_max_requests = 1      # Max test requests in half-open state
 # A confused deputy attack occurs when a privileged agent is tricked into
 # acting on behalf of an unprivileged attacker.
 
+# The check needs to know who is a delegate of whom. Declare delegations here
+# (they apply in every session); without them, or a delegation registered for
+# a session through the server API, there is nothing to enforce.
+
 [deputy]
 enabled = true
 max_delegation_depth = 3        # Maximum depth of delegation chain
-require_explicit_delegation = false  # Require explicit delegation for all actions
+
+[[deputy.delegations]]
+from = "alice"                  # delegating principal
+to = "helper-bot"               # delegate; its requests are checked
+allowed_tools = ["read_*"]      # glob patterns the delegate may call
 
 # ═══════════════════════════════════════════════════════════════════
 # SHADOW AGENT DETECTION
 # ═══════════════════════════════════════════════════════════════════
 #
-# Detects when an unknown agent claims to be a known agent, indicating
-# potential impersonation. Fingerprints agents based on JWT claims,
-# client ID, and IP hash.
+# Detects a request that claims a known agent's id but presents a different
+# fingerprint. Declare the known agents here: an agent the detector has never
+# seen is not a shadow, so without entries the check cannot fire. Components
+# an entry leaves out are not compared. On stdio the fingerprint comes from the
+# request's own `_meta`, so it only catches a naive impostor.
 
 [shadow_agent]
 enabled = true
-fingerprint_components = ["jwt_sub", "jwt_iss", "client_id", "ip_hash"]
-max_agents = 10000              # Maximum tracked agents
-trust_decay_hours = 168         # 1 week trust decay period
+max_known_agents = 10000        # Maximum tracked agents
+
+[[shadow_agent.known_agents]]
+id = "billing-agent"            # the id requests claim (_meta.agent_id)
+client_id = "billing-client"    # and the client id it must present
 
 # ═══════════════════════════════════════════════════════════════════
 # SCHEMA POISONING DETECTION (OWASP ASI05)
@@ -62,7 +74,7 @@ trust_decay_hours = 168         # 1 week trust decay period
 enabled = true
 mutation_threshold = 0.1        # 10% change triggers alert
 min_observations = 3            # Observations before establishing trust
-max_schemas = 1000              # Maximum tracked schemas
+max_tracked_schemas = 1000      # Maximum tracked schemas
 
 # ═══════════════════════════════════════════════════════════════════
 # SAMPLING ATTACK DETECTION
@@ -76,13 +88,19 @@ enabled = true
 max_requests_per_window = 10    # Rate limit per session
 window_secs = 60                # Rate limit window
 max_prompt_length = 10000       # Maximum prompt size
-scan_sensitive = true           # Enable DLP scanning
+block_sensitive_patterns = true # Block prompts with sensitive patterns
 
 # ═══════════════════════════════════════════════════════════════════
 # POLICIES WITH PHASE 2 CONDITIONS
 # ═══════════════════════════════════════════════════════════════════
 #
 # Example policies using Phase 2 context conditions.
+#
+# NOTE: the `circuit_breaker`, `shadow_agent_check` and `schema_poisoning_check`
+# conditions are accepted but are no-ops in the policy engine; it logs a warning
+# for each at load. Their parameters (tool patterns, min_trust_level,
+# require_known_fingerprint) are not enforced anywhere. The detector sections
+# above apply to every request regardless of these policies.
 
 [[policies]]
 name = "Circuit breaker for external APIs"

@@ -224,7 +224,7 @@ enabled = true
 
 The `extra_patterns` list adds domain-specific patterns on top of the built-in set. The `disabled_patterns` list suppresses specific built-in patterns that produce false positives in your environment.
 
-DLP scanning runs a 5-layer decode pipeline (raw, base64, percent-encoded, and combinations) against tool responses to catch leaked AWS keys, GitHub tokens, private keys, JWTs, and other secrets. Shadow agent detection flags attempts to spawn hidden sub-agents.
+DLP scanning runs a 5-layer decode pipeline (raw, base64, percent-encoded, and combinations) against tool responses to catch leaked AWS keys, GitHub tokens, private keys, JWTs, and other secrets. Shadow agent detection denies a request that claims a known agent's id with a different fingerprint. It needs `[[shadow_agent.known_agents]]` entries to compare against, and runs on stdio only; see the README Limitations.
 
 ---
 

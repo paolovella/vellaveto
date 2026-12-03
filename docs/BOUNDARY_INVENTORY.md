@@ -167,8 +167,8 @@ via `log_entry_with_acis` in the relay.
 | Tool drift (`governance.block_tool_drift`) | Y | Y | Y | Y | Y |
 | Circuit breaker — check before forwarding (`[circuit_breaker]`) | Y | Y | Y | Y | Y |
 | Circuit breaker — record call outcome (`tools/call`, `resources/read`) | Y | Y | Y | Y | Y |
-| Shadow agent detection (`[shadow_agent]`) | — | — | — | — | — |
-| Confused deputy (`[deputy]`) | — | — | — | — | — |
+| Shadow agent detection (`[shadow_agent]`, seeded by `known_agents`) | Y | — | — | — | — |
+| Confused deputy (`[deputy]`, seeded by `delegations`) | Y | — | — | — | — |
 | Sampling detection (`[sampling_detection]`) | Y | Y | Y | Y | Y |
 | Step-up auth tracker (`[step_up_auth]`) | — | — | — | — | — |
 
@@ -244,13 +244,21 @@ alike, though:
   reads. It is left unbuilt, and the binary logs a `SECURITY:` warning at
   startup when config enables it, rather than an "enabled" line for a check
   that does not run.
-- *Shadow agent and deputy* enforce nothing on any transport, stdio
-  included. Both need a registry: known fingerprints, and delegations. Only
-  the server's API fills one, and the server never checks requests against
-  it. stdio checks requests against its own registries, which nothing fills,
-  so every check passes. These rows previously said stdio `Y`, which was
-  wrong. (This table also listed a `/api/shadow-agents/verify` route that
-  does not exist.)
+- *Shadow agent and deputy* check requests against registries: known
+  fingerprints, and delegations.
+  - stdio now fills both from `[[shadow_agent.known_agents]]` and
+    `[[deputy.delegations]]`. Before that nothing filled them and every check
+    passed, though these rows said stdio `Y`.
+  - On stdio the fingerprint is the request's own `_meta`, so only a naive
+    impostor is caught.
+  - HTTP, WebSocket and gRPC do not run either check yet.
+  - The server fills both registries through its API but never checks
+    requests against them.
+  - (This table also listed a `/api/shadow-agents/verify` route that does
+    not exist.)
+  - Tests: `stdio_shadow_agent_seeded_from_config_*` and
+    `stdio_deputy_seeded_from_config_*` run the real binary. Each fails with
+    its seeding removed.
   The `[step_up_auth]` tracker is not consumed on stdio either; only the
   server's `/api/auth-level` routes use it. Policy conditions on an
   `auth_level` identity claim are a separate thing: the engine evaluates them

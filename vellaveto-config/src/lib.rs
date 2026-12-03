@@ -107,12 +107,14 @@ pub use etdi::{AllowedSignersConfig, AttestationConfig, EtdiConfig, VersionPinni
 
 pub use threat_detection::{
     AdvancedThreatConfig, BehavioralDetectionConfig, CircuitBreakerConfig, CrossAgentConfig,
-    DataFlowTrackingConfig, DeputyConfig, SamplingDetectionConfig, SchemaPoisoningConfig,
-    SemanticDetectionConfig, ShadowAgentConfig, MAX_ALLOWED_SAMPLING_MODELS, MAX_BEHAVIORAL_AGENTS,
-    MAX_BEHAVIORAL_TOOLS_PER_AGENT, MAX_CLUSTER_KEY_PREFIX_LEN, MAX_CLUSTER_REDIS_POOL_SIZE,
+    DataFlowTrackingConfig, DeputyConfig, KnownAgentConfig, SamplingDetectionConfig,
+    SchemaPoisoningConfig, SemanticDetectionConfig, ShadowAgentConfig, StaticDelegationConfig,
+    MAX_ALLOWED_SAMPLING_MODELS, MAX_BEHAVIORAL_AGENTS, MAX_BEHAVIORAL_TOOLS_PER_AGENT,
+    MAX_CLUSTER_KEY_PREFIX_LEN, MAX_CLUSTER_REDIS_POOL_SIZE, MAX_CONFIG_KNOWN_AGENTS,
     MAX_CROSS_AGENT_TRUSTED_AGENTS, MAX_DATA_FLOW_FINDINGS, MAX_DATA_FLOW_FINGERPRINTS,
     MAX_KNOWN_AGENTS, MAX_NON_DELEGATABLE_TOOLS, MAX_PROTECTED_TOOL_PATTERNS,
-    MAX_SEMANTIC_EXTRA_TEMPLATES, MAX_TRACKED_SCHEMAS,
+    MAX_SEMANTIC_EXTRA_TEMPLATES, MAX_STATIC_DELEGATIONS, MAX_STATIC_DELEGATION_TOOLS,
+    MAX_TRACKED_SCHEMAS,
 };
 
 pub use enterprise::{

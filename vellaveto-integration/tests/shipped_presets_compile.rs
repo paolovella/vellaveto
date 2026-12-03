@@ -384,3 +384,32 @@ fn sandworm_preset_carries_its_channel_separation_settings_in_both_copies() {
         );
     }
 }
+
+/// Every top-level `examples/*.toml` must load.
+///
+/// `examples/phase2-threat-detection.toml`, linked from `examples/README.md`,
+/// had three field names its sections reject (`max_agents`, `max_schemas`,
+/// `scan_sensitive`) and failed to load; nothing loaded it, so nobody saw.
+#[test]
+fn example_configs_all_load() {
+    let dir = repo_root().join("examples");
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    let entries = std::fs::read_dir(&dir).expect("read examples/");
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        checked += 1;
+        if let Err(e) = PolicyConfig::load_file(&path.to_string_lossy()) {
+            failures.push(format!("{}: {e}", path.display()));
+        }
+    }
+    assert!(checked > 0, "no example configs found in {}", dir.display());
+    assert!(
+        failures.is_empty(),
+        "example configs that do not load:\n  {}",
+        failures.join("\n  ")
+    );
+}
