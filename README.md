@@ -429,9 +429,9 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13192 |
+| Rust tests | 13198 |
 | SDK tests | 1060 |
-| Total tests tracked by manifest | 14252 |
+| Total tests tracked by manifest | 14258 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
@@ -689,9 +689,6 @@ are hedged the way they are.
   `shadow_agent.min_trust_level` is validated and never enforced. An earlier version of this
   entry said both "run on stdio"; that was wrong. Seeding both registries from the policy
   config is in progress.
-- **Sampling detection runs on stdio only.** `vellaveto-http-proxy` (HTTP, WebSocket,
-  gRPC, SSE) does not consult `[sampling_detection]`, and logs a `SECURITY:` warning at
-  startup if config enables it.
 - **The `[step_up_auth]` tracker is used only by the server's `/api/auth-level` routes.**
   Policy conditions on an `auth_level` identity claim are evaluated on every transport.
   Until this release the HTTP proxy built *none* of its config-gated detectors, including
@@ -772,10 +769,10 @@ default** (see [Limitations](#limitations)), so a stock install detects and forw
 changed is that setting a gate now applies everywhere a tool call is mediated.
 
 Schema poisoning, tool drift and the circuit breaker, which already denied on stdio, now
-run on HTTP, WebSocket and gRPC too; the HTTP proxy had never built them. Still open:
-sampling detection runs on stdio only. Shadow-agent and deputy detection enforce nothing
-anywhere, because nothing fills the registries the checks run against; seeding them from
-config is the next step.
+run on HTTP, WebSocket and gRPC too; the HTTP proxy had never built them, and sampling
+detection now runs on all four. Still open: shadow-agent and deputy detection enforce
+nothing anywhere, because nothing fills the registries the checks run against; seeding
+them from config is the next step.
 
 The remaining ~26 modules are the rest of this item. Per-transport coverage for every
 check is tracked in [docs/BOUNDARY_INVENTORY.md](docs/BOUNDARY_INVENTORY.md) Section 7.

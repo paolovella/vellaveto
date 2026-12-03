@@ -169,7 +169,7 @@ via `log_entry_with_acis` in the relay.
 | Circuit breaker — record call outcome (`tools/call`, `resources/read`) | Y | Y | Y | Y | Y |
 | Shadow agent detection (`[shadow_agent]`) | — | — | — | — | — |
 | Confused deputy (`[deputy]`) | — | — | — | — | — |
-| Sampling detection (`[sampling_detection]`) | Y | — | — | — | — |
+| Sampling detection (`[sampling_detection]`) | Y | Y | Y | Y | Y |
 | Step-up auth tracker (`[step_up_auth]`) | — | — | — | — | — |
 
 ### Notes on the rows above
@@ -237,10 +237,13 @@ alike, though:
   per URI with nothing recorded under that key, so it could not open; every
   transport now keys it as the constant `resources/read`, as stdio did, which
   also keeps a client from growing the breaker's map with arbitrary URIs.
-- *Sampling detection and step-up auth* have a `ProxyState` field that
-  nothing on these transports reads. They are left unbuilt, and the binary
-  logs a `SECURITY:` warning at startup when config enables one, rather than
-  an "enabled" line for a check that does not run.
+- *Sampling detection* ran on stdio only. HTTP, WebSocket and gRPC now
+  run the same `SamplingDetector` on `sampling/createMessage`, after the
+  sampling policy allows it, with stdio's event (`sampling_detector_blocked`).
+- *Step-up auth* has a `ProxyState` field that nothing on these transports
+  reads. It is left unbuilt, and the binary logs a `SECURITY:` warning at
+  startup when config enables it, rather than an "enabled" line for a check
+  that does not run.
 - *Shadow agent and deputy* enforce nothing on any transport, stdio
   included. Both need a registry: known fingerprints, and delegations. Only
   the server's API fills one, and the server never checks requests against

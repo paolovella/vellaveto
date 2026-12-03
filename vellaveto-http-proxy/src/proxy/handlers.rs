@@ -3789,6 +3789,25 @@ pub async fn handle_mcp_post(
             };
             match sampling_verdict {
                 vellaveto_mcp::elicitation::SamplingVerdict::Allow => {
+                    // [sampling_detection]: model allowlist, prompt length, rate
+                    // and content, as on stdio. Audited inside the helper.
+                    if super::helpers::check_sampling_detector(&state, &session_id, &msg, "http")
+                        .await
+                        .is_err()
+                    {
+                        let response = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32001,
+                                "message": "sampling/createMessage blocked by policy"
+                            }
+                        });
+                        return attach_session_header(
+                            (StatusCode::OK, Json(response)).into_response(),
+                            &session_id,
+                        );
+                    }
                     // SECURITY (R21-PROXY-2): Use canonicalize_body() consistently
                     // (fail-closed). Previous inline fallback to body.clone() reopened
                     // the TOCTOU gap that canonicalization is designed to close.

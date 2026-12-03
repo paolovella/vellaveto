@@ -2108,6 +2108,79 @@ pub(super) fn abac_deny_security_context(action: &Action) -> RuntimeSecurityCont
     )
 }
 
+/// Run the sampling detector (`[sampling_detection]`) on a `sampling/createMessage`
+/// the sampling policy has already allowed, as the stdio relay does: model
+/// allowlist, prompt length, per-session rate and sensitive-content checks.
+///
+/// `Ok(())` when no detector is configured or it allows the request. On a block,
+/// audits `sampling_detector_blocked` and returns the reason; the caller denies
+/// whether or not that audit write succeeded.
+pub(super) async fn check_sampling_detector(
+    state: &ProxyState,
+    session_id: &str,
+    msg: &Value,
+    transport: &str,
+) -> Result<(), String> {
+    let Some(ref detector) = state.sampling_detector else {
+        return Ok(());
+    };
+    // Same extraction as the stdio relay (relay.rs, sampling detector check).
+    let model = msg
+        .pointer("/params/modelPreferences/hints")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.pointer("/name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let prompt = msg
+        .pointer("/params/messages")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.last())
+        .and_then(|v| v.pointer("/content/text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let Err(denied) = detector.check_request(session_id, model, prompt) else {
+        return Ok(());
+    };
+    let reason = format!("Sampling blocked: {denied}");
+    tracing::warn!("SECURITY: {} (session {})", reason, session_id);
+    let action = Action::new(
+        "vellaveto",
+        "sampling_detector_blocked",
+        json!({"reason": &reason}),
+    );
+    let verdict = Verdict::Deny {
+        reason: reason.clone(),
+    };
+    let security_context = sampling_interception_security_context(&action);
+    let envelope = build_secondary_acis_envelope_with_security_context(
+        &action,
+        &verdict,
+        DecisionOrigin::RateLimiter,
+        transport,
+        Some(session_id),
+        Some(&security_context),
+    );
+    if let Err(e) = state
+        .audit
+        .log_entry_with_acis(
+            &action,
+            &verdict,
+            json!({
+                "source": "http_proxy",
+                "transport": transport,
+                "event": "sampling_detector_blocked",
+                "session": session_id,
+            }),
+            envelope,
+        )
+        .await
+    {
+        tracing::warn!("Failed to audit sampling detector block: {}", e);
+    }
+    Err(reason)
+}
+
 pub(super) fn sampling_interception_security_context(action: &Action) -> RuntimeSecurityContext {
     guard_security_context(
         action,

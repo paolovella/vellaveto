@@ -394,6 +394,21 @@ impl McpGrpcService {
                 };
                 match sampling_verdict {
                     vellaveto_mcp::elicitation::SamplingVerdict::Allow => {
+                        // [sampling_detection], as on stdio. Audited in the helper.
+                        if crate::proxy::helpers::check_sampling_detector(
+                            &self.state,
+                            session_id,
+                            &json_req,
+                            "grpc",
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return make_proto_denial_response(
+                                proto_req,
+                                "sampling/createMessage blocked by policy",
+                            );
+                        }
                         self.forward_and_scan(proto_req, &json_req, session_id, None)
                             .await
                     }

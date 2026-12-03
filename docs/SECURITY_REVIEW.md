@@ -46,9 +46,9 @@ specification and five theorems that do not exist.
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13192 |
+| Rust tests | 13198 |
 | SDK tests | 1060 |
-| Total tests tracked by manifest | 14252 |
+| Total tests tracked by manifest | 14258 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |

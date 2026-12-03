@@ -838,7 +838,7 @@ async fn main() -> Result<()> {
         shadow_agent: None,
         deputy: None,
         auth_level: None,
-        sampling_detector: None,
+        sampling_detector: security_managers.sampling_detector,
 
         // Runtime limits from config
         limits: policy_config.limits.clone(),

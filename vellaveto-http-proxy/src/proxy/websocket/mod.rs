@@ -3247,6 +3247,26 @@ async fn relay_client_to_upstream(
                         };
                         match sampling_verdict {
                             vellaveto_mcp::elicitation::SamplingVerdict::Allow => {
+                                // [sampling_detection]: model allowlist, prompt length,
+                                // rate and content, as on stdio. Audited in the helper.
+                                if super::helpers::check_sampling_detector(
+                                    &state,
+                                    &session_id,
+                                    &parsed,
+                                    "websocket",
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    let error_resp = make_ws_error_response(
+                                        Some(id),
+                                        -32001,
+                                        "sampling/createMessage blocked by policy",
+                                    );
+                                    let mut sink = client_sink.lock().await;
+                                    let _ = sink.send(Message::Text(error_resp.into())).await;
+                                    continue;
+                                }
                                 // Forward allowed sampling request
                                 // SECURITY (FIND-R48-001): Fail-closed on canonicalization failure.
                                 // Falling back to original text would create a TOCTOU gap.

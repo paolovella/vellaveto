@@ -15,25 +15,29 @@
 //! The server does not embed this proxy, so none of them ever ran here,
 //! whatever the config said.
 //!
-//! Checking the handlers showed the six are not alike. Only two are consumed on
-//! the HTTP, WebSocket and gRPC paths, so only those two are built here:
+//! Checking the handlers showed the six are not alike. Three are consumed on
+//! the HTTP, WebSocket and gRPC paths, so only those three are built here:
 //!
-//! - the **circuit breaker**, checked at `tools/call` on all three transports;
+//! - the **circuit breaker**, checked at `tools/call` and `resources/read`;
 //! - **schema lineage** (`[schema_poisoning]`, with `governance.block_tool_drift`),
 //!   observed on every `tools/list` response through the shared hook in
-//!   `helpers::extract_annotations_from_response`.
+//!   `helpers::extract_annotations_from_response`;
+//! - the **sampling detector**, checked on `sampling/createMessage` after the
+//!   sampling policy allows it, as the stdio relay does.
 //!
-//! The other four -- shadow agent, deputy, step-up auth and sampling detection --
-//! have a `ProxyState` field that nothing in this crate reads. The first three
-//! of those that have any enforcement at all have it in the stdio relay only.
-//! Building them here would only produce a log line claiming they were active,
-//! so they stay `None`, and enabling one in config logs a warning that it is not
-//! enforced on these transports.
+//! The other three -- shadow agent, deputy and step-up auth -- have a
+//! `ProxyState` field that nothing in this crate reads. Shadow agent and deputy
+//! enforce nothing on stdio either (nothing fills their registries), and the
+//! step-up tracker is used only by the server's routes. Building them here
+//! would only produce a log line claiming they were active, so they stay
+//! `None`, and enabling one in config logs a warning that it is not enforced
+//! on these transports.
 
 use std::sync::Arc;
 
 use vellaveto_config::PolicyConfig;
 use vellaveto_engine::circuit_breaker::CircuitBreakerManager;
+use vellaveto_mcp::sampling_detector::SamplingDetector;
 use vellaveto_mcp::schema_poisoning::SchemaLineageTracker;
 
 /// Detectors this proxy enforces, each `Some` only when its section is enabled.
@@ -41,6 +45,7 @@ use vellaveto_mcp::schema_poisoning::SchemaLineageTracker;
 pub struct SecurityManagers {
     pub circuit_breaker: Option<Arc<CircuitBreakerManager>>,
     pub schema_lineage: Option<Arc<SchemaLineageTracker>>,
+    pub sampling_detector: Option<Arc<SamplingDetector>>,
 }
 
 impl SecurityManagers {
@@ -62,6 +67,16 @@ impl SecurityManagers {
                     config.schema_poisoning.mutation_threshold,
                     config.schema_poisoning.min_observations,
                     config.schema_poisoning.max_tracked_schemas,
+                ))
+            }),
+            // Same parameters as the stdio proxy (vellaveto-proxy/src/main.rs).
+            sampling_detector: config.sampling_detection.enabled.then(|| {
+                Arc::new(SamplingDetector::with_config(
+                    config.sampling_detection.max_requests_per_window,
+                    config.sampling_detection.window_secs,
+                    config.sampling_detection.max_prompt_length,
+                    config.sampling_detection.allowed_models.clone(),
+                    config.sampling_detection.block_sensitive_patterns,
                 ))
             }),
         };
@@ -90,6 +105,9 @@ impl SecurityManagers {
         if self.schema_lineage.is_some() {
             names.push("schema_poisoning");
         }
+        if self.sampling_detector.is_some() {
+            names.push("sampling_detection");
+        }
         names
     }
 }
@@ -105,9 +123,6 @@ pub fn unenforced_but_enabled(config: &PolicyConfig) -> Vec<&'static str> {
     }
     if config.step_up_auth.enabled {
         names.push("step_up_auth");
-    }
-    if config.sampling_detection.enabled {
-        names.push("sampling_detection");
     }
     names
 }
@@ -129,10 +144,11 @@ mod tests {
         let mut config = PolicyConfig::default();
         config.circuit_breaker.enabled = true;
         config.schema_poisoning.enabled = true;
+        config.sampling_detection.enabled = true;
         let managers = SecurityManagers::from_config(&config);
         assert_eq!(
             managers.enabled_names(),
-            vec!["circuit_breaker", "schema_poisoning"]
+            vec!["circuit_breaker", "schema_poisoning", "sampling_detection"]
         );
     }
 
@@ -150,17 +166,11 @@ mod tests {
         config.shadow_agent.enabled = true;
         config.deputy.enabled = true;
         config.step_up_auth.enabled = true;
-        config.sampling_detection.enabled = true;
         let managers = SecurityManagers::from_config(&config);
         assert!(managers.enabled_names().is_empty());
         assert_eq!(
             unenforced_but_enabled(&config),
-            vec![
-                "shadow_agent",
-                "deputy",
-                "step_up_auth",
-                "sampling_detection"
-            ]
+            vec!["shadow_agent", "deputy", "step_up_auth"]
         );
     }
 }

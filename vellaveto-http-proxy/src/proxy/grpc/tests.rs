@@ -4743,3 +4743,99 @@ async fn test_grpc_failing_resource_reads_all_forwarded_without_a_breaker() {
     assert_eq!(executed, 3);
     assert!(!denied);
 }
+
+/// `[sampling_detection]` ran on stdio only. The sampling policy here allows any
+/// model and the detector only "safe-model", so another model isolates the
+/// detector. Returns (denied, requests that reached the upstream).
+async fn grpc_sampling(with_detector: bool, model: &str) -> Option<(bool, usize)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let counter = counter.clone();
+            async move {
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                if msg["method"] == "sampling/createMessage" {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": {}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut state = make_test_state();
+    state.upstream_url = format!("http://{addr}/mcp");
+    state.sampling_config.enabled = true;
+    state.sampling_config.allowed_models.clear();
+    state.sampling_config.max_per_session = 100;
+    if with_detector {
+        state.sampling_detector = Some(Arc::new(
+            vellaveto_mcp::sampling_detector::SamplingDetector::with_config(
+                100,
+                60,
+                10_000,
+                vec!["safe-model".to_string()],
+                false,
+            ),
+        ));
+    }
+    let sid = state.sessions.get_or_create(None);
+    let state = Arc::new(state);
+    let svc = service::McpGrpcService::new(state.clone(), 100);
+
+    let params = json!({
+        "messages": [{"role": "user", "content": {"type": "text", "text": "hello"}}],
+        "modelPreferences": {"hints": [{"name": model}]},
+        "maxTokens": 16
+    });
+    let mut request = TonicRequest::new(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id_oneof: Some(json_rpc_request::IdOneof::IdInt(1)),
+        method: "sampling/createMessage".to_string(),
+        params: Some(json_to_prost_struct(&params, 0).expect("params")),
+    });
+    request.metadata_mut().insert(
+        interceptors::METADATA_MCP_SESSION_ID,
+        sid.parse().expect("metadata session id"),
+    );
+    let resp =
+        <service::McpGrpcService as proto::mcp_service_server::McpService>::call(&svc, request)
+            .await
+            .expect("grpc call")
+            .into_inner();
+    Some((resp.error.is_some(), seen.load(Ordering::SeqCst)))
+}
+
+#[tokio::test]
+async fn test_grpc_sampling_detector_blocks_a_disallowed_model() {
+    let Some((denied, seen)) = grpc_sampling(true, "other-model").await else {
+        return;
+    };
+    assert!(denied, "expected a denial");
+    assert_eq!(seen, 0, "the blocked sampling request reached the upstream");
+}
+
+#[tokio::test]
+async fn test_grpc_sampling_detector_controls_forward() {
+    let Some((denied, seen)) = grpc_sampling(true, "safe-model").await else {
+        return;
+    };
+    assert!(!denied && seen == 1, "an allowed model was blocked");
+    let Some((denied, seen)) = grpc_sampling(false, "other-model").await else {
+        return;
+    };
+    assert!(
+        !denied && seen == 1,
+        "without a detector the request should be forwarded"
+    );
+}

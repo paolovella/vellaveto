@@ -116,6 +116,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Sampling detection now runs on HTTP, WebSocket and gRPC.** `[sampling_detection]`
+  covers the model allowlist, prompt length, per-session rate and sensitive content. It
+  ran on stdio only: the HTTP proxy never built a `SamplingDetector`.
+  - All three transports now run it on `sampling/createMessage` after the sampling policy
+    allows the request, with stdio's model and prompt extraction and its audit event
+    (`sampling_detector_blocked`).
+  - The tests let the policy allow every model and the detector only one, so a different
+    model can only be blocked by the detector. Per transport, a disallowed model is denied
+    and never reaches the upstream.
+  - Controls: an allowed model passes, and without a detector the same request is
+    forwarded.
+  - Each test is shown failing with its call removed.
 - **Correction: shadow-agent detection and confused-deputy validation enforce nothing.**
   The `ff1681a` entry below says both have "enforcement on stdio only", and
   `BOUNDARY_INVENTORY.md` §7 marked stdio `Y`. That was wrong.

@@ -9801,3 +9801,194 @@ async fn websocket_failing_resource_reads_all_forwarded_without_a_breaker() {
     };
     assert_eq!(executed, 3);
 }
+
+// ════════════════════════════════
+// SAMPLING DETECTOR ON HTTP, WS
+// ════════════════════════════════
+//
+// `[sampling_detection]` ran on stdio only: the HTTP proxy never built a
+// SamplingDetector. The sampling *policy* here allows any model; the detector
+// allows only "safe-model", so a request hinting another model isolates the
+// detector.
+
+fn sampling_request(id: u64, model: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "sampling/createMessage",
+           "params": {"messages": [{"role": "user", "content": {"type": "text", "text": "hello"}}],
+                      "modelPreferences": {"hints": [{"name": model}]},
+                      "maxTokens": 16}})
+}
+
+fn sampling_detector() -> Arc<vellaveto_mcp::sampling_detector::SamplingDetector> {
+    Arc::new(
+        vellaveto_mcp::sampling_detector::SamplingDetector::with_config(
+            100,
+            60,
+            10_000,
+            vec!["safe-model".to_string()],
+            false,
+        ),
+    )
+}
+
+fn allow_sampling_policy(state: &mut ProxyState) {
+    state.sampling_config.enabled = true;
+    state.sampling_config.allowed_models.clear();
+    state.sampling_config.max_per_session = 100;
+}
+
+/// An HTTP upstream that counts the requests it receives with `method`.
+async fn start_counting_upstream(method: &'static str) -> Option<(String, Arc<AtomicUsize>)> {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let counter = counter.clone();
+            async move {
+                let msg: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                if msg["method"] == method {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": {}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    Some((format!("http://{addr}/mcp"), seen))
+}
+
+/// One sampling request over HTTP. Returns the response, how many sampling
+/// requests reached the upstream, and the audit entries.
+async fn http_sampling(
+    detector: Option<Arc<vellaveto_mcp::sampling_detector::SamplingDetector>>,
+    model: &str,
+) -> Option<(Value, usize, Vec<Value>)> {
+    let (upstream, seen) = start_counting_upstream("sampling/createMessage").await?;
+    let tmp = TempDir::new().unwrap();
+    let mut state = build_test_state(&upstream, &tmp);
+    allow_sampling_policy(&mut state);
+    state.sampling_detector = detector;
+    let app = build_router(state);
+    let (resp, _) = post_mcp(&app, None, sampling_request(1, model)).await;
+    let entries: Vec<Value> = tokio::fs::read_to_string(tmp.path().join("audit.log"))
+        .await
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    Some((resp, seen.load(Ordering::SeqCst), entries))
+}
+
+#[tokio::test]
+async fn http_sampling_detector_blocks_a_disallowed_model() {
+    let Some((resp, seen, entries)) = http_sampling(Some(sampling_detector()), "other-model").await
+    else {
+        return;
+    };
+    assert!(resp.get("error").is_some(), "expected a denial, got {resp}");
+    assert_eq!(seen, 0, "the blocked sampling request reached the upstream");
+    assert!(
+        has_event(&entries, "sampling_detector_blocked"),
+        "{entries:?}"
+    );
+}
+
+/// Controls: an allowed model passes the detector, and with no detector the
+/// disallowed model is forwarded (the sampling policy alone allows it).
+#[tokio::test]
+async fn http_sampling_detector_controls_forward() {
+    let Some((_, seen, _)) = http_sampling(Some(sampling_detector()), "safe-model").await else {
+        return;
+    };
+    assert_eq!(seen, 1, "an allowed model was blocked");
+    let Some((_, seen, _)) = http_sampling(None, "other-model").await else {
+        return;
+    };
+    assert_eq!(
+        seen, 1,
+        "without a detector the request should be forwarded"
+    );
+}
+
+/// A WebSocket upstream that counts the requests it receives with `method`.
+async fn start_counting_ws_upstream(method: &'static str) -> Option<(String, Arc<AtomicUsize>)> {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::get(move |ws: axum::extract::ws::WebSocketUpgrade| {
+            let counter = counter.clone();
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(message)) = socket.recv().await {
+                        let axum::extract::ws::Message::Text(text) = message else {
+                            continue;
+                        };
+                        let msg: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+                        if msg["method"] == method {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                        let reply = json!({"jsonrpc": "2.0", "id": id, "result": {}});
+                        let _ = socket
+                            .send(axum::extract::ws::Message::Text(reply.to_string().into()))
+                            .await;
+                    }
+                })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    Some((format!("http://{addr}/mcp"), seen))
+}
+
+async fn ws_sampling(
+    detector: Option<Arc<vellaveto_mcp::sampling_detector::SamplingDetector>>,
+    model: &str,
+) -> Option<(Value, usize)> {
+    let (upstream, seen) = start_counting_ws_upstream("sampling/createMessage").await?;
+    let tmp = TempDir::new().unwrap();
+    let mut state = build_test_state(&upstream, &tmp);
+    allow_sampling_policy(&mut state);
+    state.sampling_detector = detector;
+    let sid = state.sessions.get_or_create(None);
+    let proxy_ws_url = start_proxy_ws_server(state).await?;
+    let out = ws_session_send(&proxy_ws_url, &sid, &[sampling_request(1, model)]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    Some((out[0].clone(), seen.load(Ordering::SeqCst)))
+}
+
+#[tokio::test]
+async fn websocket_sampling_detector_blocks_a_disallowed_model() {
+    let Some((resp, seen)) = ws_sampling(Some(sampling_detector()), "other-model").await else {
+        return;
+    };
+    assert!(resp.get("error").is_some(), "expected a denial, got {resp}");
+    assert_eq!(seen, 0, "the blocked sampling request reached the upstream");
+}
+
+#[tokio::test]
+async fn websocket_sampling_detector_controls_forward() {
+    let Some((_, seen)) = ws_sampling(Some(sampling_detector()), "safe-model").await else {
+        return;
+    };
+    assert_eq!(seen, 1, "an allowed model was blocked");
+    let Some((_, seen)) = ws_sampling(None, "other-model").await else {
+        return;
+    };
+    assert_eq!(
+        seen, 1,
+        "without a detector the request should be forwarded"
+    );
+}
