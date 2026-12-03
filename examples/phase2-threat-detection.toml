@@ -51,8 +51,9 @@ allowed_tools = ["read_*"]      # glob patterns the delegate may call
 # Detects a request that claims a known agent's id but presents a different
 # fingerprint. Declare the known agents here: an agent the detector has never
 # seen is not a shadow, so without entries the check cannot fire. Components
-# an entry leaves out are not compared. On stdio the fingerprint comes from the
-# request's own `_meta`, so it only catches a naive impostor.
+# an entry leaves out are not compared. The fingerprint comes from the request's
+# own `_meta`, so it only catches a naive impostor, unless OAuth is on (HTTP
+# proxy), where the authenticated subject is the `jwt_sub` compared.
 
 [shadow_agent]
 enabled = true

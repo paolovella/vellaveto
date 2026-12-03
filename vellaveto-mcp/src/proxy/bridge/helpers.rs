@@ -21,67 +21,19 @@ use vellaveto_types::{Action, AgentFingerprint, RuntimeSecurityContext, SinkClas
 
 impl ProxyBridge {
     fn rpc_meta(msg: &Value) -> Option<&Value> {
-        msg.get("_meta")
-            .or_else(|| msg.get("params").and_then(|p| p.get("_meta")))
+        crate::agent_meta::rpc_meta(msg)
     }
 
     /// Extract agent fingerprint from MCP message `_meta` field.
-    ///
-    /// MCP 2025-11-25 allows clients to include identity information in `_meta`.
-    /// This extracts fingerprint components if present.
+    /// Shared with the HTTP proxy through [`crate::agent_meta`].
     pub(super) fn extract_fingerprint_from_meta(msg: &Value) -> AgentFingerprint {
-        let meta = Self::rpc_meta(msg);
-
-        AgentFingerprint {
-            jwt_sub: meta
-                .and_then(|m| m.get("agent_id"))
-                .or_else(|| meta.and_then(|m| m.get("agentId")))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            jwt_iss: meta
-                .and_then(|m| m.get("issuer"))
-                .or_else(|| meta.and_then(|m| m.get("iss")))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            client_id: meta
-                .and_then(|m| m.get("client_id"))
-                .or_else(|| meta.and_then(|m| m.get("clientId")))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            ip_hash: None, // Not available in stdio proxy
-        }
+        crate::agent_meta::fingerprint_from_meta(msg)
     }
 
-    /// Extract claimed agent ID from MCP message.
-    ///
-    /// SECURITY (FIND-R136-004): Length-capped and control-char-filtered to
-    /// prevent log injection and unbounded memory from malicious `_meta.agent_id`.
+    /// Extract the claimed agent ID from `_meta`, length-capped and filtered.
+    /// Shared with the HTTP proxy through [`crate::agent_meta`].
     pub(super) fn extract_agent_id(msg: &Value) -> Option<String> {
-        /// Maximum length for a claimed agent ID from `_meta`.
-        /// Matches `MAX_ENV_AGENT_ID_LENGTH` in relay.rs.
-        const MAX_CLAIMED_AGENT_ID_LEN: usize = 256;
-
-        let meta = Self::rpc_meta(msg)?;
-        let raw = meta
-            .get("agent_id")
-            .or_else(|| meta.get("agentId"))
-            .and_then(|v| v.as_str())?;
-
-        if raw.len() > MAX_CLAIMED_AGENT_ID_LEN {
-            tracing::warn!(
-                len = raw.len(),
-                max = MAX_CLAIMED_AGENT_ID_LEN,
-                "claimed agent_id in _meta exceeds maximum length — ignoring"
-            );
-            return None;
-        }
-        if vellaveto_types::has_dangerous_chars(raw) {
-            tracing::warn!(
-                "claimed agent_id in _meta contains control or Unicode format characters — ignoring"
-            );
-            return None;
-        }
-        Some(raw.to_string())
+        crate::agent_meta::claimed_agent_id(msg)
     }
 
     /// Extract a transport-supplied runtime security context from MCP message

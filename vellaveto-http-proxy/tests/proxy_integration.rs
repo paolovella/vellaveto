@@ -9992,3 +9992,270 @@ async fn websocket_sampling_detector_controls_forward() {
         "without a detector the request should be forwarded"
     );
 }
+
+// ════════════════════════════════
+// SHADOW AGENT AND DEPUTY ON HTTP, WS
+// ════════════════════════════════
+//
+// Both detectors were never built by this proxy, and on stdio their registries
+// were empty, so neither could deny anything anywhere. They are now seeded from
+// `[[shadow_agent.known_agents]]` and `[[deputy.delegations]]` and checked at
+// tools/call. The policy allows read_file, so only the detectors can deny it.
+
+fn shadow_detector() -> Arc<vellaveto_mcp::shadow_agent::ShadowAgentDetector> {
+    let config = vellaveto_config::ShadowAgentConfig {
+        enabled: true,
+        known_agents: vec![vellaveto_config::KnownAgentConfig {
+            id: "billing".to_string(),
+            jwt_sub: None,
+            jwt_iss: None,
+            client_id: Some("billing-client".to_string()),
+        }],
+        ..Default::default()
+    };
+    Arc::new(vellaveto_mcp::shadow_agent::ShadowAgentDetector::from_config(&config))
+}
+
+/// `helper-bot` is a delegate of `alice` and may call only `allowed`.
+fn deputy_validator(allowed: &str) -> Arc<vellaveto_engine::deputy::DeputyValidator> {
+    let config = vellaveto_config::DeputyConfig {
+        enabled: true,
+        delegations: vec![vellaveto_config::StaticDelegationConfig {
+            from: "alice".to_string(),
+            to: "helper-bot".to_string(),
+            allowed_tools: vec![allowed.to_string()],
+        }],
+        ..Default::default()
+    };
+    Arc::new(vellaveto_mcp::deputy_config::deputy_from_config(&config))
+}
+
+#[derive(Clone, Copy)]
+enum IdentityCheck {
+    None,
+    Shadow,
+    Deputy(&'static str),
+}
+
+fn apply_identity_check(state: &mut ProxyState, check: IdentityCheck) {
+    match check {
+        IdentityCheck::None => {}
+        IdentityCheck::Shadow => state.shadow_agent = Some(shadow_detector()),
+        IdentityCheck::Deputy(allowed) => state.deputy = Some(deputy_validator(allowed)),
+    }
+}
+
+fn identity_read_call(id: u64, meta: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+           "params": {"name": "read_file", "arguments": {"path": "/tmp/identity-check"},
+                      "_meta": meta}})
+}
+
+/// One read_file call over HTTP. Returns the response, how many tool calls
+/// reached the upstream, and the audit entries.
+async fn http_identity_call(
+    check: IdentityCheck,
+    meta: Value,
+) -> Option<(Value, usize, Vec<Value>)> {
+    http_identity_request(check, "tools/call", identity_read_call(1, meta)).await
+}
+
+async fn http_identity_request(
+    check: IdentityCheck,
+    method: &'static str,
+    request: Value,
+) -> Option<(Value, usize, Vec<Value>)> {
+    let (upstream, seen) = start_counting_upstream(method).await?;
+    let tmp = TempDir::new().unwrap();
+    let mut state = build_test_state(&upstream, &tmp);
+    apply_identity_check(&mut state, check);
+    let app = build_router(state);
+    let (resp, _) = post_mcp(&app, None, request).await;
+    let entries: Vec<Value> = tokio::fs::read_to_string(tmp.path().join("audit.log"))
+        .await
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    Some((resp, seen.load(Ordering::SeqCst), entries))
+}
+
+#[tokio::test]
+async fn http_shadow_agent_denies_a_mismatched_fingerprint() {
+    let meta = json!({"agent_id": "billing", "client_id": "intruder"});
+    let Some((resp, seen, entries)) = http_identity_call(IdentityCheck::Shadow, meta).await else {
+        return;
+    };
+    assert!(resp.get("error").is_some(), "impostor allowed: {resp}");
+    assert_eq!(seen, 0, "the impostor's call reached the upstream");
+    assert!(has_event(&entries, "shadow_agent_detected"), "{entries:?}");
+}
+
+/// Controls: the matching fingerprint is forwarded, and without a detector the
+/// mismatched one is too.
+#[tokio::test]
+async fn http_shadow_agent_controls_forward() {
+    let legit = json!({"agent_id": "billing", "client_id": "billing-client"});
+    let Some((_, seen, _)) = http_identity_call(IdentityCheck::Shadow, legit).await else {
+        return;
+    };
+    assert_eq!(seen, 1, "the registered agent was blocked");
+    let impostor = json!({"agent_id": "billing", "client_id": "intruder"});
+    let Some((_, seen, _)) = http_identity_call(IdentityCheck::None, impostor).await else {
+        return;
+    };
+    assert_eq!(seen, 1, "without a detector the call should be forwarded");
+}
+
+#[tokio::test]
+async fn http_deputy_denies_a_tool_outside_the_delegation() {
+    let meta = json!({"agent_id": "helper-bot"});
+    let Some((resp, seen, entries)) =
+        http_identity_call(IdentityCheck::Deputy("write_*"), meta).await
+    else {
+        return;
+    };
+    assert!(
+        resp.get("error").is_some(),
+        "non-delegated tool allowed: {resp}"
+    );
+    assert_eq!(seen, 0, "the non-delegated call reached the upstream");
+    assert!(
+        has_event(&entries, "deputy_validation_failed"),
+        "{entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn http_deputy_controls_forward() {
+    let meta = json!({"agent_id": "helper-bot"});
+    let Some((_, seen, _)) =
+        http_identity_call(IdentityCheck::Deputy("read_*"), meta.clone()).await
+    else {
+        return;
+    };
+    assert_eq!(seen, 1, "the delegated tool was blocked");
+    let Some((_, seen, _)) = http_identity_call(IdentityCheck::None, meta).await else {
+        return;
+    };
+    assert_eq!(seen, 1, "without a validator the call should be forwarded");
+}
+
+async fn ws_identity_call(check: IdentityCheck, meta: Value) -> Option<(Value, usize)> {
+    ws_identity_request(check, "tools/call", identity_read_call(1, meta)).await
+}
+
+async fn ws_identity_request(
+    check: IdentityCheck,
+    method: &'static str,
+    request: Value,
+) -> Option<(Value, usize)> {
+    let (upstream, seen) = start_counting_ws_upstream(method).await?;
+    let tmp = TempDir::new().unwrap();
+    let mut state = build_test_state(&upstream, &tmp);
+    apply_identity_check(&mut state, check);
+    let sid = state.sessions.get_or_create(None);
+    let proxy_ws_url = start_proxy_ws_server(state).await?;
+    let out = ws_session_send(&proxy_ws_url, &sid, &[request]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    Some((out[0].clone(), seen.load(Ordering::SeqCst)))
+}
+
+#[tokio::test]
+async fn websocket_shadow_agent_denies_a_mismatched_fingerprint() {
+    let meta = json!({"agent_id": "billing", "client_id": "intruder"});
+    let Some((resp, seen)) = ws_identity_call(IdentityCheck::Shadow, meta).await else {
+        return;
+    };
+    assert!(resp.get("error").is_some(), "impostor allowed: {resp}");
+    assert_eq!(seen, 0, "the impostor's call reached the upstream");
+}
+
+#[tokio::test]
+async fn websocket_shadow_agent_controls_forward() {
+    let legit = json!({"agent_id": "billing", "client_id": "billing-client"});
+    let Some((_, seen)) = ws_identity_call(IdentityCheck::Shadow, legit).await else {
+        return;
+    };
+    assert_eq!(seen, 1, "the registered agent was blocked");
+    let impostor = json!({"agent_id": "billing", "client_id": "intruder"});
+    let Some((_, seen)) = ws_identity_call(IdentityCheck::None, impostor).await else {
+        return;
+    };
+    assert_eq!(seen, 1, "without a detector the call should be forwarded");
+}
+
+#[tokio::test]
+async fn websocket_deputy_denies_a_tool_outside_the_delegation() {
+    let meta = json!({"agent_id": "helper-bot"});
+    let Some((resp, seen)) = ws_identity_call(IdentityCheck::Deputy("write_*"), meta).await else {
+        return;
+    };
+    assert!(
+        resp.get("error").is_some(),
+        "non-delegated tool allowed: {resp}"
+    );
+    assert_eq!(seen, 0, "the non-delegated call reached the upstream");
+}
+
+#[tokio::test]
+async fn websocket_deputy_controls_forward() {
+    let meta = json!({"agent_id": "helper-bot"});
+    let Some((_, seen)) = ws_identity_call(IdentityCheck::Deputy("read_*"), meta.clone()).await
+    else {
+        return;
+    };
+    assert_eq!(seen, 1, "the delegated tool was blocked");
+    let Some((_, seen)) = ws_identity_call(IdentityCheck::None, meta).await else {
+        return;
+    };
+    assert_eq!(seen, 1, "without a validator the call should be forwarded");
+}
+
+/// stdio runs both checks on resources/read too (the deputy tool name is
+/// "resources/read"), so HTTP and WebSocket do as well.
+fn identity_resource_read(meta: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read",
+           "params": {"uri": "file:///tmp/identity-check", "_meta": meta}})
+}
+
+#[tokio::test]
+async fn http_identity_checks_cover_resource_reads() {
+    let impostor = json!({"agent_id": "billing", "client_id": "intruder"});
+    let delegate = json!({"agent_id": "helper-bot"});
+    let cases = [
+        (IdentityCheck::Shadow, impostor.clone(), true),
+        (IdentityCheck::None, impostor, false),
+        (IdentityCheck::Deputy("read_*"), delegate.clone(), true),
+        (IdentityCheck::Deputy("resources/*"), delegate, false),
+    ];
+    for (check, meta, deny) in cases {
+        let req = identity_resource_read(meta.clone());
+        let Some((resp, seen, _)) = http_identity_request(check, "resources/read", req).await
+        else {
+            return;
+        };
+        assert_eq!(resp.get("error").is_some(), deny, "{meta}: {resp}");
+        assert_eq!(seen, usize::from(!deny), "{meta}: forwarded count");
+    }
+}
+
+#[tokio::test]
+async fn websocket_identity_checks_cover_resource_reads() {
+    let impostor = json!({"agent_id": "billing", "client_id": "intruder"});
+    let delegate = json!({"agent_id": "helper-bot"});
+    let cases = [
+        (IdentityCheck::Shadow, impostor.clone(), true),
+        (IdentityCheck::None, impostor, false),
+        (IdentityCheck::Deputy("read_*"), delegate.clone(), true),
+        (IdentityCheck::Deputy("resources/*"), delegate, false),
+    ];
+    for (check, meta, deny) in cases {
+        let req = identity_resource_read(meta.clone());
+        let Some((resp, seen)) = ws_identity_request(check, "resources/read", req).await else {
+            return;
+        };
+        assert_eq!(resp.get("error").is_some(), deny, "{meta}: {resp}");
+        assert_eq!(seen, usize::from(!deny), "{meta}: forwarded count");
+    }
+}

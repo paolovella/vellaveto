@@ -2108,6 +2108,142 @@ pub(super) fn abac_deny_security_context(action: &Action) -> RuntimeSecurityCont
     )
 }
 
+/// Shadow-agent and deputy checks for a tool call, as the stdio relay runs them.
+///
+/// - Shadow agent: when the request claims an agent id (`_meta.agent_id`), its
+///   fingerprint is compared with the one configured for that id. `jwt_sub` is
+///   the authenticated OAuth subject when there is one; the other components,
+///   and `jwt_sub` without OAuth, come from `_meta` exactly as on stdio, so a
+///   `[[shadow_agent.known_agents]]` entry means the same on every transport.
+/// - Deputy: the principal is the authenticated agent identity, else the OAuth
+///   subject, else the claimed id. A configured delegate may call only its
+///   allowed tools.
+///
+/// `Ok(())` when neither detector is configured or both pass. On a denial,
+/// audits stdio's event (`shadow_agent_detected` / `deputy_validation_failed`)
+/// and returns the reason; the caller denies whether or not the audit write
+/// succeeded.
+pub(super) async fn check_agent_identity(
+    state: &ProxyState,
+    session_id: &str,
+    msg: &Value,
+    tool: &str,
+    action: &Action,
+    transport: &str,
+) -> Result<(), String> {
+    if state.shadow_agent.is_none() && state.deputy.is_none() {
+        return Ok(());
+    }
+    let (oauth_subject, identity_subject) = state
+        .sessions
+        .get(session_id)
+        .map(|s| {
+            (
+                s.oauth_subject.clone(),
+                s.agent_identity.as_ref().and_then(|i| i.subject.clone()),
+            )
+        })
+        .unwrap_or((None, None));
+    let claimed = vellaveto_mcp::agent_meta::claimed_agent_id(msg);
+
+    if let (Some(detector), Some(claimed_id)) = (state.shadow_agent.as_ref(), claimed.as_deref()) {
+        let mut fingerprint = vellaveto_mcp::agent_meta::fingerprint_from_meta(msg);
+        if let Some(ref sub) = oauth_subject {
+            fingerprint.jwt_sub = Some(sub.clone());
+        }
+        if fingerprint.is_populated() {
+            if let Err(alert) = detector.detect_shadow(claimed_id, &fingerprint) {
+                let reason = format!(
+                    "Shadow agent detected: claimed identity '{claimed_id}' does not match fingerprint"
+                );
+                tracing::warn!("SECURITY: {} (session {})", reason, session_id);
+                audit_agent_identity_denial(
+                    state,
+                    action,
+                    &reason,
+                    DecisionOrigin::InjectionScanner,
+                    transport,
+                    session_id,
+                    json!({
+                        "source": "http_proxy",
+                        "transport": transport,
+                        "event": "shadow_agent_detected",
+                        "session": session_id,
+                        "claimed_id": claimed_id,
+                        "expected_summary": alert.expected_fingerprint.summary(),
+                        "actual_summary": alert.actual_fingerprint.summary(),
+                        "severity": format!("{:?}", alert.severity),
+                    }),
+                )
+                .await;
+                return Err(reason);
+            }
+        }
+    }
+
+    if let Some(deputy) = state.deputy.as_ref() {
+        let principal = identity_subject.or(oauth_subject).or(claimed);
+        if let Some(principal) = principal.as_deref() {
+            if let Err(err) = deputy.validate_action_binding(session_id, tool, principal) {
+                let reason = err.to_string();
+                tracing::warn!(
+                    "SECURITY: Deputy validation failed for '{}' -> '{}': {}",
+                    principal,
+                    tool,
+                    reason
+                );
+                audit_agent_identity_denial(
+                    state,
+                    action,
+                    &reason,
+                    DecisionOrigin::CapabilityEnforcement,
+                    transport,
+                    session_id,
+                    json!({
+                        "source": "http_proxy",
+                        "transport": transport,
+                        "event": "deputy_validation_failed",
+                        "session": session_id,
+                        "principal": principal,
+                        "tool": tool,
+                    }),
+                )
+                .await;
+                return Err(reason);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn audit_agent_identity_denial(
+    state: &ProxyState,
+    action: &Action,
+    reason: &str,
+    origin: DecisionOrigin,
+    transport: &str,
+    session_id: &str,
+    metadata: Value,
+) {
+    let verdict = Verdict::Deny {
+        reason: reason.to_string(),
+    };
+    let envelope = vellaveto_mcp::mediation::build_secondary_acis_envelope(
+        action,
+        &verdict,
+        origin,
+        transport,
+        Some(session_id),
+    );
+    if let Err(e) = state
+        .audit
+        .log_entry_with_acis(action, &verdict, metadata, envelope)
+        .await
+    {
+        tracing::warn!("Failed to audit agent identity denial: {}", e);
+    }
+}
+
 /// Run the sampling detector (`[sampling_detection]`) on a `sampling/createMessage`
 /// the sampling policy has already allowed, as the stdio relay does: model
 /// allowlist, prompt length, per-session rate and sensitive-content checks.

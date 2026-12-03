@@ -4839,3 +4839,250 @@ async fn test_grpc_sampling_detector_controls_forward() {
         "without a detector the request should be forwarded"
     );
 }
+
+/// Shadow-agent and deputy checks on gRPC tools/call, seeded from config as on
+/// stdio. The policy allows read_file, so only the detectors can deny it.
+/// `check`: 0 none, 1 shadow detector, 2 deputy allowing `write_*`, 3 deputy
+/// allowing `read_*`. `oauth` sets the session's authenticated OAuth subject.
+/// Returns (denied, tool calls that reached the upstream).
+async fn grpc_identity_call(check: u8, meta: Value) -> Option<(bool, usize)> {
+    grpc_identity_call_as(check, meta, None, None).await
+}
+
+async fn grpc_identity_call_as(
+    check: u8,
+    meta: Value,
+    oauth: Option<&str>,
+    registered_sub: Option<&str>,
+) -> Option<(bool, usize)> {
+    let params = json!({"name": "read_file", "arguments": {"path": "/tmp/identity-check"},
+                        "_meta": meta});
+    grpc_identity_request(check, "tools/call", params, oauth, registered_sub, "read_*").await
+}
+
+/// `allowed_ok` is the deputy glob for check 3.
+async fn grpc_identity_request(
+    check: u8,
+    method: &'static str,
+    params: Value,
+    oauth: Option<&str>,
+    registered_sub: Option<&str>,
+    allowed_ok: &str,
+) -> Option<(bool, usize)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let counter = counter.clone();
+            async move {
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                if msg["method"] == method {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": {}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut state = make_test_state();
+    state.upstream_url = format!("http://{addr}/mcp");
+    let policies = vec![
+        vellaveto_types::Policy {
+            id: "read_file:*".to_string(),
+            name: "Allow read_file".to_string(),
+            policy_type: vellaveto_types::PolicyType::Allow,
+            priority: 100,
+            path_rules: None,
+            network_rules: None,
+        },
+        vellaveto_types::Policy {
+            id: "resources:read".to_string(),
+            name: "Allow resource reads".to_string(),
+            policy_type: vellaveto_types::PolicyType::Allow,
+            priority: 100,
+            path_rules: None,
+            network_rules: None,
+        },
+    ];
+    state.engine =
+        Arc::new(vellaveto_engine::PolicyEngine::with_policies(false, &policies).expect("compile"));
+    state.policies = Arc::new(policies);
+    match check {
+        1 => {
+            let config = vellaveto_config::ShadowAgentConfig {
+                enabled: true,
+                known_agents: vec![vellaveto_config::KnownAgentConfig {
+                    id: "billing".to_string(),
+                    jwt_sub: registered_sub.map(str::to_string),
+                    jwt_iss: None,
+                    client_id: Some("billing-client".to_string()),
+                }],
+                ..Default::default()
+            };
+            state.shadow_agent = Some(Arc::new(
+                vellaveto_mcp::shadow_agent::ShadowAgentDetector::from_config(&config),
+            ));
+        }
+        2 | 3 => {
+            let allowed = if check == 2 { "write_*" } else { allowed_ok };
+            let config = vellaveto_config::DeputyConfig {
+                enabled: true,
+                delegations: vec![vellaveto_config::StaticDelegationConfig {
+                    from: "alice".to_string(),
+                    to: "helper-bot".to_string(),
+                    allowed_tools: vec![allowed.to_string()],
+                }],
+                ..Default::default()
+            };
+            state.deputy = Some(Arc::new(vellaveto_mcp::deputy_config::deputy_from_config(
+                &config,
+            )));
+        }
+        _ => {}
+    }
+    let sid = state.sessions.get_or_create(None);
+    if let Some(subject) = oauth {
+        if let Some(mut session) = state.sessions.get_mut(&sid) {
+            session.oauth_subject = Some(subject.to_string());
+        }
+    }
+    let state = Arc::new(state);
+    let svc = service::McpGrpcService::new(state.clone(), 100);
+
+    let mut request = TonicRequest::new(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id_oneof: Some(json_rpc_request::IdOneof::IdInt(1)),
+        method: method.to_string(),
+        params: Some(json_to_prost_struct(&params, 0).expect("params")),
+    });
+    request.metadata_mut().insert(
+        interceptors::METADATA_MCP_SESSION_ID,
+        sid.parse().expect("metadata session id"),
+    );
+    let resp =
+        <service::McpGrpcService as proto::mcp_service_server::McpService>::call(&svc, request)
+            .await
+            .expect("grpc call")
+            .into_inner();
+    Some((resp.error.is_some(), seen.load(Ordering::SeqCst)))
+}
+
+#[tokio::test]
+async fn test_grpc_shadow_agent_denies_a_mismatched_fingerprint() {
+    let meta = json!({"agent_id": "billing", "client_id": "intruder"});
+    let Some((denied, seen)) = grpc_identity_call(1, meta).await else {
+        return;
+    };
+    assert!(denied, "impostor allowed");
+    assert_eq!(seen, 0, "the impostor's call reached the upstream");
+}
+
+#[tokio::test]
+async fn test_grpc_shadow_agent_controls_forward() {
+    let legit = json!({"agent_id": "billing", "client_id": "billing-client"});
+    let Some((denied, seen)) = grpc_identity_call(1, legit).await else {
+        return;
+    };
+    assert!(!denied && seen == 1, "the registered agent was blocked");
+    let impostor = json!({"agent_id": "billing", "client_id": "intruder"});
+    let Some((denied, seen)) = grpc_identity_call(0, impostor).await else {
+        return;
+    };
+    assert!(
+        !denied && seen == 1,
+        "without a detector the call should be forwarded"
+    );
+}
+
+#[tokio::test]
+async fn test_grpc_deputy_denies_a_tool_outside_the_delegation() {
+    let Some((denied, seen)) = grpc_identity_call(2, json!({"agent_id": "helper-bot"})).await
+    else {
+        return;
+    };
+    assert!(denied, "non-delegated tool allowed");
+    assert_eq!(seen, 0, "the non-delegated call reached the upstream");
+}
+
+#[tokio::test]
+async fn test_grpc_deputy_controls_forward() {
+    let meta = json!({"agent_id": "helper-bot"});
+    let Some((denied, seen)) = grpc_identity_call(3, meta.clone()).await else {
+        return;
+    };
+    assert!(!denied && seen == 1, "the delegated tool was blocked");
+    let Some((denied, seen)) = grpc_identity_call(0, meta).await else {
+        return;
+    };
+    assert!(
+        !denied && seen == 1,
+        "without a validator the call should be forwarded"
+    );
+}
+
+/// The authenticated OAuth subject outranks self-reported `_meta`: it is the
+/// fingerprint's `jwt_sub`, and the deputy principal.
+#[tokio::test]
+async fn test_grpc_identity_checks_use_the_oauth_subject() {
+    let meta = json!({"agent_id": "billing", "client_id": "billing-client"});
+    // Registered with jwt_sub "svc-billing": the authenticated subject matches.
+    let Some((denied, seen)) =
+        grpc_identity_call_as(1, meta.clone(), Some("svc-billing"), Some("svc-billing")).await
+    else {
+        return;
+    };
+    assert!(!denied && seen == 1, "the authenticated agent was blocked");
+    // Another authenticated subject claiming the same id is a shadow, even
+    // with the right client id in _meta.
+    let Some((denied, seen)) =
+        grpc_identity_call_as(1, meta, Some("someone-else"), Some("svc-billing")).await
+    else {
+        return;
+    };
+    assert!(
+        denied && seen == 0,
+        "a different OAuth subject was accepted"
+    );
+    // Deputy: the OAuth subject is the delegate; claiming a non-delegate id in
+    // _meta does not escape the delegation.
+    let Some((denied, seen)) =
+        grpc_identity_call_as(2, json!({"agent_id": "alice"}), Some("helper-bot"), None).await
+    else {
+        return;
+    };
+    assert!(denied && seen == 0, "the delegate escaped via _meta");
+}
+
+/// stdio runs both checks on resources/read too (deputy tool "resources/read").
+#[tokio::test]
+async fn test_grpc_identity_checks_cover_resource_reads() {
+    let impostor = json!({"agent_id": "billing", "client_id": "intruder"});
+    let delegate = json!({"agent_id": "helper-bot"});
+    // (check, meta, deputy glob for check 3, denied)
+    let cases = [
+        (1, impostor.clone(), "", true),
+        (0, impostor, "", false),
+        (3, delegate.clone(), "read_*", true),
+        (3, delegate, "resources/*", false),
+    ];
+    for (check, meta, allowed, deny) in cases {
+        let params = json!({"uri": "file:///tmp/identity-check", "_meta": meta});
+        let Some((denied, seen)) =
+            grpc_identity_request(check, "resources/read", params, None, None, allowed).await
+        else {
+            return;
+        };
+        assert_eq!(denied, deny, "{meta}");
+        assert_eq!(seen, usize::from(!deny), "{meta}: forwarded count");
+    }
+}

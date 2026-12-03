@@ -116,6 +116,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Shadow-agent and deputy checks now run on HTTP, WebSocket and gRPC, for `tools/call`
+  and `resources/read`.** `vellaveto-http-proxy` left both detectors `None`; it now
+  builds them from config with the same seeding as stdio (next entry), and warns when a
+  section is enabled with no entries.
+  - One helper, `check_agent_identity`, runs both checks on all three transports, with
+    stdio's audit events (`shadow_agent_detected`, `deputy_validation_failed`). On
+    `resources/read` the deputy tool name is `resources/read`, as on stdio.
+  - The claimed id and fingerprint come from `_meta`, read by the new shared module
+    `vellaveto_mcp::agent_meta`, which the stdio relay now uses too.
+  - With OAuth on, the authenticated subject replaces `_meta` as the fingerprint's
+    `jwt_sub` and as the deputy principal; for the deputy principal, a session's agent
+    identity outranks both. Without OAuth, identity is self-reported, as on stdio.
+  - Not yet covered on these transports: sampling, elicitation, tasks and extension
+    methods, which stdio also checks.
+  - `step_up_auth` is now the only config-gated detector the proxy warns it does not
+    enforce.
+
+  Tests:
+  - For each transport and detector: a deny case (mismatched fingerprint; tool outside
+    the delegation) that is not forwarded, and controls (matching fingerprint, delegated
+    tool, no detector) that are. One test per transport covers `resources/read`.
+  - `test_grpc_identity_checks_use_the_oauth_subject` checks that the OAuth subject wins
+    over `_meta` for both checks.
+  - Each deny case fails with the check disabled. The resource-read tests fail with only
+    the `resources/read` checks disabled, and the OAuth test fails when either
+    precedence rule is reversed.
 - **Shadow-agent and deputy checks can now fire on stdio, from registries seeded by
   config.** Both ran on stdio against registries nothing filled, so neither could deny
   anything.
@@ -134,7 +160,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The stdio proxy warns at startup when either section is enabled with no entries.
   - On stdio the fingerprint is self-reported (`_meta`), so this catches only a naive
     impostor.
-  - HTTP, WebSocket and gRPC do not run either check yet.
+  - HTTP, WebSocket and gRPC did not run either check at this point; see the entry
+    above.
 
   Tests:
   - `stdio_shadow_agent_seeded_from_config_*` and `stdio_deputy_seeded_from_config_*` run

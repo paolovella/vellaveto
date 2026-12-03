@@ -23,7 +23,7 @@ approval gate, and audit hook.
 | `handle_passthrough()` | Unknown methods | Memory poisoning | — | N | N | N | `log_entry_with_acis` |
 | `handle_child_response()` | Server responses | — | — | Y | Y | N | `log_entry_with_acis` |
 | `handle_tools_list_response()` | `tools/list` response | — | — | N | Y (schema) | N | `log_entry_with_acis` |
-| `handle_agent_message()` | JSON-RPC routing | Shadow agent FP (no registry source; never fires) | — | N | Y | Y | `log_entry_with_acis` |
+| `handle_agent_message()` | JSON-RPC routing | Shadow agent FP (seeded by `[[shadow_agent.known_agents]]`) | — | N | Y | Y | `log_entry_with_acis` |
 | Batch rejection | JSON-RPC batch | — | — | N | N | N | `log_entry_with_acis` |
 
 **Session identity:** Per-relay UUID (`RelayState.session_id`), agent identity
@@ -167,8 +167,8 @@ via `log_entry_with_acis` in the relay.
 | Tool drift (`governance.block_tool_drift`) | Y | Y | Y | Y | Y |
 | Circuit breaker — check before forwarding (`[circuit_breaker]`) | Y | Y | Y | Y | Y |
 | Circuit breaker — record call outcome (`tools/call`, `resources/read`) | Y | Y | Y | Y | Y |
-| Shadow agent detection (`[shadow_agent]`, seeded by `known_agents`) | Y | — | — | — | — |
-| Confused deputy (`[deputy]`, seeded by `delegations`) | Y | — | — | — | — |
+| Shadow agent detection (`[shadow_agent]`, seeded by `known_agents`) | Y | Y¹ | Y¹ | Y¹ | Y¹ |
+| Confused deputy (`[deputy]`, seeded by `delegations`) | Y | Y¹ | Y¹ | Y¹ | Y¹ |
 | Sampling detection (`[sampling_detection]`) | Y | Y | Y | Y | Y |
 | Step-up auth tracker (`[step_up_auth]`) | — | — | — | — | — |
 
@@ -251,7 +251,17 @@ alike, though:
     passed, though these rows said stdio `Y`.
   - On stdio the fingerprint is the request's own `_meta`, so only a naive
     impostor is caught.
-  - HTTP, WebSocket and gRPC do not run either check yet.
+  - ¹ HTTP, WebSocket and gRPC (and SSE, which shares the HTTP POST path)
+    run both checks on `tools/call` and `resources/read` only. stdio also
+    runs them on sampling, elicitation, tasks and extension methods. The
+    shared helper is `helpers::check_agent_identity`. With OAuth on, the
+    authenticated subject replaces `_meta` as the fingerprint's `jwt_sub`
+    and as the deputy principal; without it, identity is self-reported as
+    on stdio.
+  - Tests: `{http,websocket}_{shadow_agent,deputy}_*`,
+    `*_identity_checks_cover_resource_reads` and
+    `test_grpc_identity_checks_use_the_oauth_subject`. Each deny case fails
+    with the check disabled.
   - The server fills both registries through its API but never checks
     requests against them.
   - (This table also listed a `/api/shadow-agents/verify` route that does

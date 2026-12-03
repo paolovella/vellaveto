@@ -830,13 +830,13 @@ async fn main() -> Result<()> {
         // Config-gated detectors. These used to be hard-coded to None under a
         // comment saying vellaveto-server initialised them; the server does not
         // embed this proxy, so they never ran here whatever the config said.
-        // Only the two this proxy enforces are built; for the other four,
-        // nothing on HTTP/WS/gRPC reads the field, so they stay None and
-        // SecurityManagers::from_config warns when config enables them.
+        // The five this proxy enforces are built; step-up auth is read by
+        // nothing on HTTP/WS/gRPC, so it stays None and
+        // SecurityManagers::from_config warns when config enables it.
         circuit_breaker: security_managers.circuit_breaker,
         schema_lineage: security_managers.schema_lineage,
-        shadow_agent: None,
-        deputy: None,
+        shadow_agent: security_managers.shadow_agent,
+        deputy: security_managers.deputy,
         auth_level: None,
         sampling_detector: security_managers.sampling_detector,
 

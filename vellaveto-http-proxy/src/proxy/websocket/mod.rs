@@ -1439,6 +1439,28 @@ async fn relay_client_to_upstream(
                             }
                         }
 
+                        // Shadow-agent and deputy checks, as on stdio.
+                        if super::helpers::check_agent_identity(
+                            &state,
+                            &session_id,
+                            &parsed,
+                            tool_name,
+                            &action,
+                            "websocket",
+                        )
+                        .await
+                        .is_err()
+                        {
+                            let error = make_ws_error_response(
+                                Some(id),
+                                -32001,
+                                "Request blocked: security policy violation",
+                            );
+                            let mut sink = client_sink.lock().await;
+                            let _ = sink.send(Message::Text(error.into())).await;
+                            continue;
+                        }
+
                         // SECURITY (FIND-R46-008): Circuit breaker check.
                         // If the circuit is open for this tool, reject immediately.
                         if let Some(ref circuit_breaker) = state.circuit_breaker {
@@ -2574,6 +2596,28 @@ async fn relay_client_to_upstream(
                                 let _ = sink.send(Message::Text(error.into())).await;
                                 continue;
                             }
+                        }
+
+                        // Shadow-agent and deputy checks, as on stdio.
+                        if super::helpers::check_agent_identity(
+                            &state,
+                            &session_id,
+                            &parsed,
+                            "resources/read",
+                            &action,
+                            "websocket",
+                        )
+                        .await
+                        .is_err()
+                        {
+                            let error = make_ws_error_response(
+                                Some(id),
+                                -32001,
+                                "Request blocked: security policy violation",
+                            );
+                            let mut sink = client_sink.lock().await;
+                            let _ = sink.send(Message::Text(error.into())).await;
+                            continue;
                         }
 
                         // SECURITY (FIND-R115-042): Circuit breaker check for resource reads.

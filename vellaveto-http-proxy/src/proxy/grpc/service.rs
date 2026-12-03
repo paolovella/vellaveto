@@ -1628,6 +1628,25 @@ impl McpGrpcService {
         }
 
         let mut action = extractor::extract_action(tool_name, arguments);
+
+        // Shadow-agent and deputy checks, as on stdio.
+        if crate::proxy::helpers::check_agent_identity(
+            &self.state,
+            session_id,
+            json_req,
+            tool_name,
+            &action,
+            "grpc",
+        )
+        .await
+        .is_err()
+        {
+            return make_proto_error_response(
+                proto_req,
+                -32001,
+                "Request blocked: security policy violation",
+            );
+        }
         let mut matched_approval_id: Option<String> = None;
         let mut matched_approval_registry: Option<&'static str> = None;
 
@@ -2610,6 +2629,25 @@ impl McpGrpcService {
             return make_proto_denial_response(
                 proto_req,
                 "Response blocked: sensitive content detected",
+            );
+        }
+
+        // Shadow-agent and deputy checks, as on stdio.
+        if crate::proxy::helpers::check_agent_identity(
+            &self.state,
+            session_id,
+            json_req,
+            "resources/read",
+            &action,
+            "grpc",
+        )
+        .await
+        .is_err()
+        {
+            return make_proto_error_response(
+                proto_req,
+                -32001,
+                "Request blocked: security policy violation",
             );
         }
 

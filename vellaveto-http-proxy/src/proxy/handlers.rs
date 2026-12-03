@@ -1385,6 +1385,32 @@ pub async fn handle_mcp_post(
 
             let mut action = extractor::extract_action(&tool_name, &arguments);
 
+            // Shadow-agent and deputy checks ([shadow_agent], [deputy]), as on stdio.
+            if super::helpers::check_agent_identity(
+                &state,
+                &session_id,
+                &msg,
+                &tool_name,
+                &action,
+                "http",
+            )
+            .await
+            .is_err()
+            {
+                let error_response = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32001,
+                        "message": "Request blocked: security policy violation",
+                    }
+                });
+                return attach_session_header(
+                    (StatusCode::OK, Json(error_response)).into_response(),
+                    &session_id,
+                );
+            }
+
             // =========================================================
             // Phase 3.1: Circuit Breaker Check (OWASP ASI08)
             // =========================================================
@@ -3190,6 +3216,32 @@ pub async fn handle_mcp_post(
             // DNS rebinding protection for resource reads
             if state.engine.has_ip_rules() {
                 resolve_domains(&mut action).await;
+            }
+
+            // Shadow-agent and deputy checks, as on stdio (deputy tool "resources/read").
+            if super::helpers::check_agent_identity(
+                &state,
+                &session_id,
+                &msg,
+                "resources/read",
+                &action,
+                "http",
+            )
+            .await
+            .is_err()
+            {
+                let error_response = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32001,
+                        "message": "Request blocked: security policy violation",
+                    }
+                });
+                return attach_session_header(
+                    (StatusCode::OK, Json(error_response)).into_response(),
+                    &session_id,
+                );
             }
 
             // SECURITY (FIND-R112-004): Circuit breaker check for resource reads.

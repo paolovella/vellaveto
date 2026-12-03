@@ -258,8 +258,10 @@ require_message_signing = true
 **Risk:** Medium
 
 **Vellaveto Mitigations (enforced at runtime):**
-- Shadow agent detection via fingerprinting. **Not enforced yet:** nothing fills the
-  fingerprint registry the check runs against, so it never fires
+- Shadow agent detection via fingerprinting, against agents declared in
+  `[[shadow_agent.known_agents]]`. Without entries it never fires. Without OAuth the
+  fingerprint is self-reported (`_meta`), so it catches only a naive impostor; with OAuth
+  on the HTTP proxy, the authenticated subject is compared
 - Trust level enforcement. **Not enforced:** `shadow_agent.min_trust_level` is validated
   but nothing reads it
 - A2A protocol security with message classification and Agent Card validation

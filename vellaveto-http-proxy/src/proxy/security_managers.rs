@@ -15,30 +15,33 @@
 //! The server does not embed this proxy, so none of them ever ran here,
 //! whatever the config said.
 //!
-//! Checking the handlers showed the six are not alike. Three are consumed on
-//! the HTTP, WebSocket and gRPC paths, so only those three are built here:
+//! Checking the handlers showed the six are not alike. Five are consumed on
+//! the HTTP, WebSocket and gRPC paths, so those five are built here:
 //!
 //! - the **circuit breaker**, checked at `tools/call` and `resources/read`;
 //! - **schema lineage** (`[schema_poisoning]`, with `governance.block_tool_drift`),
 //!   observed on every `tools/list` response through the shared hook in
 //!   `helpers::extract_annotations_from_response`;
 //! - the **sampling detector**, checked on `sampling/createMessage` after the
-//!   sampling policy allows it, as the stdio relay does.
+//!   sampling policy allows it, as the stdio relay does;
+//! - the **shadow-agent detector** and **deputy validator**, checked at
+//!   `tools/call` by `helpers::check_agent_identity`. Both are seeded from
+//!   config (`[[shadow_agent.known_agents]]`, `[[deputy.delegations]]`), the
+//!   same way as on stdio; without entries they have nothing to compare against.
 //!
-//! The other three -- shadow agent, deputy and step-up auth -- have a
-//! `ProxyState` field that nothing in this crate reads. Shadow agent and deputy
-//! enforce nothing on stdio either (nothing fills their registries), and the
-//! step-up tracker is used only by the server's routes. Building them here
-//! would only produce a log line claiming they were active, so they stay
-//! `None`, and enabling one in config logs a warning that it is not enforced
-//! on these transports.
+//! The sixth, step-up auth, has a `ProxyState` field that nothing in this
+//! crate reads; its tracker is used only by the server's routes. It stays
+//! `None`, and enabling it in config logs a warning that it is not enforced on
+//! these transports.
 
 use std::sync::Arc;
 
 use vellaveto_config::PolicyConfig;
 use vellaveto_engine::circuit_breaker::CircuitBreakerManager;
+use vellaveto_engine::deputy::DeputyValidator;
 use vellaveto_mcp::sampling_detector::SamplingDetector;
 use vellaveto_mcp::schema_poisoning::SchemaLineageTracker;
+use vellaveto_mcp::shadow_agent::ShadowAgentDetector;
 
 /// Detectors this proxy enforces, each `Some` only when its section is enabled.
 #[derive(Default)]
@@ -46,6 +49,8 @@ pub struct SecurityManagers {
     pub circuit_breaker: Option<Arc<CircuitBreakerManager>>,
     pub schema_lineage: Option<Arc<SchemaLineageTracker>>,
     pub sampling_detector: Option<Arc<SamplingDetector>>,
+    pub shadow_agent: Option<Arc<ShadowAgentDetector>>,
+    pub deputy: Option<Arc<DeputyValidator>>,
 }
 
 impl SecurityManagers {
@@ -79,7 +84,30 @@ impl SecurityManagers {
                     config.sampling_detection.block_sensitive_patterns,
                 ))
             }),
+            // Seeded from config, as on stdio (vellaveto-proxy/src/main.rs).
+            shadow_agent: config
+                .shadow_agent
+                .enabled
+                .then(|| Arc::new(ShadowAgentDetector::from_config(&config.shadow_agent))),
+            deputy: config.deputy.enabled.then(|| {
+                Arc::new(vellaveto_mcp::deputy_config::deputy_from_config(
+                    &config.deputy,
+                ))
+            }),
         };
+
+        if config.shadow_agent.enabled && config.shadow_agent.known_agents.is_empty() {
+            tracing::warn!(
+                "SECURITY: [shadow_agent] is enabled with no [[shadow_agent.known_agents]]; \
+                 nothing registers an agent in this process, so the check cannot deny anything"
+            );
+        }
+        if config.deputy.enabled && config.deputy.delegations.is_empty() {
+            tracing::warn!(
+                "SECURITY: [deputy] is enabled with no [[deputy.delegations]]; nothing registers \
+                 a delegation in this process, so the check cannot deny anything"
+            );
+        }
 
         let enabled = managers.enabled_names();
         if enabled.is_empty() {
@@ -108,6 +136,12 @@ impl SecurityManagers {
         if self.sampling_detector.is_some() {
             names.push("sampling_detection");
         }
+        if self.shadow_agent.is_some() {
+            names.push("shadow_agent");
+        }
+        if self.deputy.is_some() {
+            names.push("deputy");
+        }
         names
     }
 }
@@ -115,12 +149,6 @@ impl SecurityManagers {
 /// Config sections that are enabled but that this proxy does not enforce.
 pub fn unenforced_but_enabled(config: &PolicyConfig) -> Vec<&'static str> {
     let mut names = Vec::new();
-    if config.shadow_agent.enabled {
-        names.push("shadow_agent");
-    }
-    if config.deputy.enabled {
-        names.push("deputy");
-    }
     if config.step_up_auth.enabled {
         names.push("step_up_auth");
     }
@@ -145,10 +173,18 @@ mod tests {
         config.circuit_breaker.enabled = true;
         config.schema_poisoning.enabled = true;
         config.sampling_detection.enabled = true;
+        config.shadow_agent.enabled = true;
+        config.deputy.enabled = true;
         let managers = SecurityManagers::from_config(&config);
         assert_eq!(
             managers.enabled_names(),
-            vec!["circuit_breaker", "schema_poisoning", "sampling_detection"]
+            vec![
+                "circuit_breaker",
+                "schema_poisoning",
+                "sampling_detection",
+                "shadow_agent",
+                "deputy"
+            ]
         );
     }
 
@@ -163,14 +199,9 @@ mod tests {
     #[test]
     fn test_unenforced_sections_are_named_not_built() {
         let mut config = PolicyConfig::default();
-        config.shadow_agent.enabled = true;
-        config.deputy.enabled = true;
         config.step_up_auth.enabled = true;
         let managers = SecurityManagers::from_config(&config);
         assert!(managers.enabled_names().is_empty());
-        assert_eq!(
-            unenforced_but_enabled(&config),
-            vec!["shadow_agent", "deputy", "step_up_auth"]
-        );
+        assert_eq!(unenforced_but_enabled(&config), vec!["step_up_auth"]);
     }
 }

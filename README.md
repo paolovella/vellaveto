@@ -429,9 +429,9 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13213 |
+| Rust tests | 13231 |
 | SDK tests | 1060 |
-| Total tests tracked by manifest | 14273 |
+| Total tests tracked by manifest | 14291 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
@@ -681,15 +681,19 @@ are hedged the way they are.
 - **DPoP is scoped to the HTTP proxy's OAuth path**, not every transport.
 - **A2A Agent Card signature enforcement runs on the A2A listener only.** The stdio relay
   does not verify cards, and the `a2a` feature is off by default.
-- **Shadow-agent detection and confused-deputy validation work on stdio only, and only
-  with configured entries.** Each needs a registry: known agent fingerprints, and
-  delegations.
-  - **stdio** fills them from `[[shadow_agent.known_agents]]` and `[[deputy.delegations]]`.
-    Enabling either section without entries still enforces nothing, and the proxy warns at
-    startup.
-  - **Fingerprints on stdio are self-reported.** They come from the request's own `_meta`,
-    so only a naive impostor is caught.
-  - **HTTP, WebSocket and gRPC do not run these checks yet.**
+- **Shadow-agent detection and confused-deputy validation work only with configured
+  entries.** Each needs a registry: known agent fingerprints, and delegations.
+  - **Both proxies** fill them from `[[shadow_agent.known_agents]]` and
+    `[[deputy.delegations]]`. Enabling either section without entries still enforces
+    nothing, and the proxies warn at startup.
+  - **Coverage differs by transport.** stdio checks `tools/call`, `resources/read`,
+    sampling, elicitation, tasks and extension methods. HTTP, WebSocket and gRPC check
+    `tools/call` and `resources/read` only.
+  - **Identity is self-reported unless OAuth is on.** The claimed id and the fingerprint
+    come from the request's own `_meta`, so without OAuth only a naive impostor is
+    caught, and a delegate that does not name itself is not constrained. With OAuth on
+    the HTTP proxy, the authenticated subject is the fingerprint's `jwt_sub` and the
+    deputy principal.
   - **The server** fills both registries through its API (`POST /api/shadow-agents`,
     `POST /api/deputies`) but never checks requests against them.
   - **Never-read config fields.** `shadow_agent.min_trust_level`, `fingerprint_components`,
@@ -779,8 +783,10 @@ changed is that setting a gate now applies everywhere a tool call is mediated.
 
 Schema poisoning, tool drift and the circuit breaker, which already denied on stdio, now
 run on HTTP, WebSocket and gRPC too; the HTTP proxy had never built them, and sampling
-detection now runs on all four. Still open: shadow-agent and deputy detection run on stdio
-only, from registries seeded by config; HTTP, WebSocket and gRPC do not run them yet.
+detection now runs on all four. Shadow-agent and deputy checks, seeded from config, run on
+all four for `tools/call` and `resources/read`. Still open: stdio also runs them on
+sampling, elicitation, tasks and extension methods, and the HTTP proxy's transports do not
+yet.
 
 The remaining ~26 modules are the rest of this item. Per-transport coverage for every
 check is tracked in [docs/BOUNDARY_INVENTORY.md](docs/BOUNDARY_INVENTORY.md) Section 7.

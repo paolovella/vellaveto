@@ -15,8 +15,8 @@ This document records a lot of completed work, so read this first: the live list
 is **missing** is [Roadmap](README.md#roadmap) in the README. The headline gaps are the
 ~30 detection modules that run in advisory mode rather than blocking, the absence of any
 third-party security audit, 650 `cargo-vet` exemptions against an empty `audits.toml`,
-shadow-agent, deputy and sampling detection having no enforcement on the HTTP proxy's
-transports (stdio only), and Phase 3 (multi-agent containment), which has not started.
+shadow-agent and deputy checks covering only `tools/call` and `resources/read` on the HTTP
+proxy's transports (stdio covers six paths), and Phase 3 (multi-agent containment), which has not started.
 
 ---
 
