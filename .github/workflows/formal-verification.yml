@@ -174,10 +174,14 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
 
+      # --no-install-recommends, as ci.yml's "Coq Formal Proofs" job does: with
+      # recommends, apt also pulls packages the proofs never use, and on a slow
+      # mirror the download alone outran the 30-minute timeout (cancelled during
+      # "Install Coq" on #594 at f5abc145 while the ci.yml job passed).
       - name: Install Coq
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq coq
+          sudo apt-get install -y -qq --no-install-recommends coq
 
       - name: Build Coq proofs
         working-directory: formal/coq

@@ -108,7 +108,15 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha
 
+      # The GitHub Actions cache can evict a blob that the cache manifest still
+      # references; buildx then fails with "failed to compute cache key ...
+      # 404 BlobNotFound" before building anything (#594 at f5abc145). The
+      # first attempt uses the cache; only if it fails, the build runs again
+      # without importing it. A genuine build error fails the second attempt
+      # too, so the job still goes red on real failures.
       - name: Build and push
+        id: build
+        continue-on-error: true
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -117,6 +125,18 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push (retry without the cache)
+        if: steps.build.outcome == 'failure'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          no-cache: true
           cache-to: type=gha,mode=max
 
       - name: Scan image for vulnerabilities
