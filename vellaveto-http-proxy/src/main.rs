@@ -517,7 +517,14 @@ async fn main() -> Result<()> {
 
     // Initialize audit logger
     let audit_path = PathBuf::from(&args.audit_log);
-    let mut audit_logger = AuditLogger::new(audit_path.clone());
+    // Checkpoint signing key (VELLAVETO_SIGNING_KEY, else a persistent 0600 key
+    // file beside the audit log). Without one, create_checkpoint() always
+    // failed here, so truncation of this proxy's log could not be detected.
+    let mut audit_logger = vellaveto_audit::configure_checkpoint_signing(
+        AuditLogger::new(audit_path.clone()),
+        &audit_path,
+    )
+    .map_err(|e| anyhow::anyhow!("audit checkpoint key: {e}"))?;
 
     // Wire custom PII patterns from config into audit logger
     if !policy_config.audit.custom_pii_patterns.is_empty() {
@@ -539,11 +546,29 @@ async fn main() -> Result<()> {
 
     let audit = Arc::new(audit_logger);
 
-    if let Err(e) = audit.initialize_chain().await {
-        tracing::warn!("Failed to initialize audit chain: {}", e);
-    }
+    // SECURITY: Fail-closed, as the stdio proxy (R230-PROXY-1) and the shield
+    // already are. A tampered chain does not fail here (it starts a new segment
+    // and stays detectable); what does is a log that cannot be read or is over
+    // the size cap. Starting anyway left the chain head unseeded and the
+    // sequence counter at 0, so new entries reused sequence numbers.
+    audit.initialize_chain().await.context(
+        "Failed to initialize audit chain — refusing to start with an unreadable audit log",
+    )?;
 
     tracing::info!("Audit log: {}", audit_path.display());
+
+    let checkpoint_interval = vellaveto_audit::checkpoint_interval_from_env();
+    if checkpoint_interval > 0 {
+        vellaveto_audit::spawn_periodic_checkpoints(
+            audit.clone(),
+            Duration::from_secs(checkpoint_interval),
+        );
+        tracing::info!("Audit checkpoint task enabled (every {checkpoint_interval}s)");
+    } else {
+        tracing::warn!(
+            "SECURITY: VELLAVETO_CHECKPOINT_INTERVAL is 0 — periodic audit checkpoints disabled"
+        );
+    }
 
     // Session store
     let session_store =
@@ -726,6 +751,10 @@ async fn main() -> Result<()> {
     };
 
     // Build shared state
+    let security_managers =
+        vellaveto_http_proxy::proxy::security_managers::SecurityManagers::from_config(
+            &policy_config,
+        );
     let state = ProxyState {
         engine: Arc::new(engine),
         policies: Arc::new(policies),
@@ -798,14 +827,18 @@ async fn main() -> Result<()> {
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false),
 
-        // Phase 3.1 Security Managers - disabled by default in HTTP proxy
-        // These are initialized via vellaveto-server when running in server mode
-        circuit_breaker: None,
-        shadow_agent: None,
-        deputy: None,
-        schema_lineage: None,
+        // Config-gated detectors. These used to be hard-coded to None under a
+        // comment saying vellaveto-server initialised them; the server does not
+        // embed this proxy, so they never ran here whatever the config said.
+        // The five this proxy enforces are built; step-up auth is read by
+        // nothing on HTTP/WS/gRPC, so it stays None and
+        // SecurityManagers::from_config warns when config enables it.
+        circuit_breaker: security_managers.circuit_breaker,
+        schema_lineage: security_managers.schema_lineage,
+        shadow_agent: security_managers.shadow_agent,
+        deputy: security_managers.deputy,
         auth_level: None,
-        sampling_detector: None,
+        sampling_detector: security_managers.sampling_detector,
 
         // Runtime limits from config
         limits: policy_config.limits.clone(),
@@ -1255,7 +1288,7 @@ async fn main() -> Result<()> {
             cp.id,
             cp.entry_count
         ),
-        Err(e) => tracing::debug!("Shutdown checkpoint skipped: {}", e),
+        Err(e) => tracing::warn!("Failed to create shutdown audit checkpoint: {}", e),
     }
 
     tracing::info!("Proxy shut down gracefully");

@@ -125,6 +125,13 @@ pub struct PendingApproval {
     /// without parsing free-form reason strings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub containment_context: Option<ApprovalContainmentContext>,
+    /// Digest of the policy set the approval was requested under
+    /// (`vellaveto_canonical::policy_set_digest`). Consumption is refused unless
+    /// it equals the digest of the policies in force, so an approval cannot
+    /// outlive the policy it was granted under. `None` (records from before this
+    /// field, or created without one) is never consumable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_digest: Option<String>,
 }
 
 impl PendingApproval {
@@ -760,6 +767,34 @@ pub fn extract_presented_approval_id_from_rpc_meta(msg: &Value) -> Option<String
 /// principals cannot piggyback on each other's pending approvals. Without
 /// this, principal A could create an approval and principal B could resolve
 /// it, effectively approving on behalf of A.
+/// Length of a policy digest: SHA-256 hex.
+const POLICY_DIGEST_LEN: usize = 64;
+
+/// Check a policy digest's format: 64 hex characters (SHA-256).
+pub fn validate_policy_digest(digest: &str) -> Result<(), String> {
+    if digest.len() != POLICY_DIGEST_LEN || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("policy_digest must be 64 hex characters".to_string());
+    }
+    Ok(())
+}
+
+/// True only when the approval recorded a digest and it equals the current one.
+/// Constant-time over equal-length inputs; the digests are not secret, but this
+/// keeps the comparison free of early exits all the same.
+pub fn policy_digest_matches(recorded: Option<&str>, current: &str) -> bool {
+    let Some(recorded) = recorded else {
+        return false;
+    };
+    if recorded.len() != current.len() || current.is_empty() {
+        return false;
+    }
+    recorded
+        .bytes()
+        .zip(current.bytes())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
 fn compute_dedup_key(
     action: &Action,
     reason: &str,
@@ -1067,6 +1102,10 @@ impl ApprovalStore {
     ///
     /// The write lock is acquired before persistence to prevent a visibility
     /// gap where the approval exists on disk but not in memory (Finding #27).
+    ///
+    /// Records no policy digest, so the approval can be resolved but never
+    /// consumed by `consume_approved`. Enforcement paths use
+    /// `create_with_context` with the digest of the policies in force.
     pub async fn create(
         &self,
         action: Action,
@@ -1082,11 +1121,15 @@ impl ApprovalStore {
             session_id,
             action_fingerprint,
             None,
+            None,
         )
         .await
     }
 
-    /// Create a new pending approval with optional semantic-containment context.
+    /// Create a new pending approval with optional semantic-containment context,
+    /// bound to `policy_digest`, the digest of the policies in force
+    /// (`vellaveto_canonical::policy_set_digest`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_with_context(
         &self,
         action: Action,
@@ -1095,7 +1138,11 @@ impl ApprovalStore {
         session_id: Option<String>,
         action_fingerprint: Option<String>,
         containment_context: Option<ApprovalContainmentContext>,
+        policy_digest: Option<String>,
     ) -> Result<String, ApprovalError> {
+        if let Some(ref digest) = policy_digest {
+            validate_policy_digest(digest).map_err(ApprovalError::Validation)?;
+        }
         // SECURITY (FIND-R46-011): Validate reason length at the store level.
         // SECURITY (R246-APPR-1): Don't expose actual length in error message.
         if reason.len() > MAX_REASON_LEN {
@@ -1216,12 +1263,18 @@ impl ApprovalStore {
             if let Some(existing_id) = dedup.get(&dedup_key) {
                 let pending = self.pending.read().await;
                 if let Some(existing) = pending.get(existing_id) {
-                    if existing.status == ApprovalStatus::Pending {
+                    // Reuse only an approval requested under the same policies: one
+                    // from before a policy change can never be consumed, so handing
+                    // it back would strand the request.
+                    if existing.status == ApprovalStatus::Pending
+                        && existing.policy_digest == policy_digest
+                    {
                         return Ok(existing_id.clone());
                     }
                 }
-                // If the existing approval is no longer pending (or was removed),
-                // fall through to create a new one and update the dedup index.
+                // If the existing approval is no longer pending (or was removed, or
+                // predates a policy change), fall through to create a new one and
+                // update the dedup index.
             }
         }
 
@@ -1252,6 +1305,7 @@ impl ApprovalStore {
             session_id,
             action_fingerprint,
             containment_context,
+            policy_digest,
         };
 
         // SECURITY (FIND-029/FIND-030): Acquire both locks in consistent order
@@ -1266,7 +1320,9 @@ impl ApprovalStore {
         // Double-check dedup under both write locks to handle races
         if let Some(existing_id) = dedup.get(&dedup_key) {
             if let Some(existing) = pending.get(existing_id) {
-                if existing.status == ApprovalStatus::Pending {
+                if existing.status == ApprovalStatus::Pending
+                    && existing.policy_digest == approval.policy_digest
+                {
                     return Ok(existing_id.clone());
                 }
             }
@@ -1636,6 +1692,7 @@ impl ApprovalStore {
         id: &str,
         session_id: Option<&str>,
         action_fingerprint: Option<&str>,
+        current_policy_digest: &str,
     ) -> Result<bool, ApprovalError> {
         let mut pending = self.pending.write().await;
         let approval = pending
@@ -1650,6 +1707,18 @@ impl ApprovalStore {
             if let Err(e) = self.persist_approval(approval).await {
                 tracing::warn!("Failed to persist expired approval during consume: {e}");
             }
+            return Ok(false);
+        }
+
+        // An approval only authorizes under the policies it was requested under.
+        // A record without a digest (created before this check, or via `create`)
+        // is refused: fail-closed, at the cost of one re-approval.
+        if !policy_digest_matches(approval.policy_digest.as_deref(), current_policy_digest) {
+            tracing::warn!(
+                approval_id = %id,
+                "SECURITY: refusing approval granted under a different policy set \
+                 (or with no recorded policy digest)"
+            );
             return Ok(false);
         }
 
@@ -1862,6 +1931,10 @@ impl ApprovalStore {
 
 #[cfg(test)]
 mod tests {
+
+    /// A policy digest for tests (the store only checks format and equality).
+    const TEST_POLICY_DIGEST: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     use super::*;
     use serde_json::json;
     use tempfile::TempDir;
@@ -1999,6 +2072,7 @@ mod tests {
                     execution_is_ephemeral: true,
                     counterfactual_review_required: true,
                 }),
+                Some(TEST_POLICY_DIGEST.to_string()),
             )
             .await
             .unwrap();
@@ -2645,6 +2719,7 @@ mod tests {
                 None,
                 None,
                 Some(first),
+                Some(TEST_POLICY_DIGEST.to_string()),
             )
             .await
             .unwrap();
@@ -2656,6 +2731,7 @@ mod tests {
                 None,
                 None,
                 Some(second),
+                Some(TEST_POLICY_DIGEST.to_string()),
             )
             .await
             .unwrap();
@@ -2700,6 +2776,7 @@ mod tests {
                 None,
                 None,
                 Some(low_risk),
+                Some(TEST_POLICY_DIGEST.to_string()),
             )
             .await
             .unwrap();
@@ -2711,6 +2788,7 @@ mod tests {
                 None,
                 None,
                 Some(high_risk),
+                Some(TEST_POLICY_DIGEST.to_string()),
             )
             .await
             .unwrap();
@@ -2766,6 +2844,7 @@ mod tests {
                 None,
                 None,
                 Some(first),
+                Some(TEST_POLICY_DIGEST.to_string()),
             )
             .await
             .unwrap();
@@ -2777,6 +2856,7 @@ mod tests {
                 None,
                 None,
                 Some(second),
+                Some(TEST_POLICY_DIGEST.to_string()),
             )
             .await
             .unwrap();
@@ -4332,6 +4412,7 @@ mod tests {
             session_id: Some("session-a".to_string()),
             action_fingerprint: Some(action_fingerprint.clone()),
             containment_context: None,
+            policy_digest: None,
         };
 
         assert!(approval.scope_matches(Some("session-a"), Some(action_fingerprint.as_str())));
@@ -4356,6 +4437,7 @@ mod tests {
             session_id: Some(bind_session_scope("session-a")),
             action_fingerprint: Some(action_fingerprint.clone()),
             containment_context: None,
+            policy_digest: None,
         };
 
         assert!(approval.scope_matches(Some("session-a"), Some(action_fingerprint.as_str())));
@@ -4416,12 +4498,14 @@ mod tests {
         let action_fingerprint = sample_action_fingerprint();
 
         let id = store
-            .create(
+            .create_with_context(
                 test_action(),
                 "needs review".to_string(),
                 Some("requester".to_string()),
                 Some(session_id.clone()),
                 Some(action_fingerprint.clone()),
+                None,
+                Some(TEST_POLICY_DIGEST.to_string()),
             )
             .await
             .unwrap();
@@ -4431,7 +4515,8 @@ mod tests {
             .consume_approved(
                 &id,
                 Some(session_id.as_str()),
-                Some(action_fingerprint.as_str())
+                Some(action_fingerprint.as_str()),
+                TEST_POLICY_DIGEST
             )
             .await
             .unwrap());
@@ -4439,7 +4524,8 @@ mod tests {
             .consume_approved(
                 &id,
                 Some(session_id.as_str()),
-                Some(action_fingerprint.as_str())
+                Some(action_fingerprint.as_str()),
+                TEST_POLICY_DIGEST
             )
             .await
             .unwrap());
@@ -4475,7 +4561,8 @@ mod tests {
             .consume_approved(
                 &id,
                 Some("other-session"),
-                Some(action_fingerprint.as_str())
+                Some(action_fingerprint.as_str()),
+                TEST_POLICY_DIGEST
             )
             .await
             .unwrap());
@@ -4509,7 +4596,8 @@ mod tests {
             .consume_approved(
                 &id,
                 Some("session-123"),
-                Some(sample_action_fingerprint().as_str())
+                Some(sample_action_fingerprint().as_str()),
+                TEST_POLICY_DIGEST
             )
             .await
             .unwrap());
@@ -4552,6 +4640,7 @@ mod tests {
                 &id,
                 Some(sample_session_id().as_str()),
                 Some(sample_action_fingerprint().as_str()),
+                TEST_POLICY_DIGEST,
             )
             .await
             .unwrap();
@@ -4732,30 +4821,34 @@ mod tests {
 
         // Create + approve + consume
         let id1 = store
-            .create(
+            .create_with_context(
                 test_action(),
                 "needs review".to_string(),
                 Some("requester".to_string()),
                 Some(session_id.clone()),
                 Some(fp.clone()),
+                None,
+                Some(TEST_POLICY_DIGEST.to_string()),
             )
             .await
             .unwrap();
         store.approve(&id1, "reviewer").await.unwrap();
         assert!(store
-            .consume_approved(&id1, Some(&session_id), Some(&fp))
+            .consume_approved(&id1, Some(&session_id), Some(&fp), TEST_POLICY_DIGEST)
             .await
             .unwrap());
 
         // After consume, creating an identical approval should produce a NEW id,
         // not return the consumed one. This proves dedup_index was cleaned.
         let id2 = store
-            .create(
+            .create_with_context(
                 test_action(),
                 "needs review".to_string(),
                 Some("requester".to_string()),
                 Some(session_id.clone()),
                 Some(fp.clone()),
+                None,
+                Some(TEST_POLICY_DIGEST.to_string()),
             )
             .await
             .unwrap();
@@ -4824,6 +4917,7 @@ mod tests {
             session_id: Some("session-abc".to_string()),
             action_fingerprint: Some("sha256:abc".to_string()),
             containment_context: None,
+            policy_digest: None,
         };
         let summary = approval.fact_summary();
         assert!(summary.headline.contains("execute_command"));
@@ -4856,6 +4950,7 @@ mod tests {
                 effective_trust_tier: Some(TrustTier::High),
                 ..ApprovalContainmentContext::default()
             }),
+            policy_digest: None,
         };
         // Trust dropped from High to Low
         let result = check_approval_lineage_drift(&approval, Some(TrustTier::Low), 0);
@@ -4882,6 +4977,7 @@ mod tests {
                 semantic_taint: vec![SemanticTaint::Untrusted],
                 ..ApprovalContainmentContext::default()
             }),
+            policy_digest: None,
         };
         // 3 taint labels now vs 1 at creation
         let result = check_approval_lineage_drift(&approval, None, 3);
@@ -4909,6 +5005,7 @@ mod tests {
                 semantic_taint: vec![SemanticTaint::Untrusted],
                 ..ApprovalContainmentContext::default()
             }),
+            policy_digest: None,
         };
         // Same trust, same taint count
         let result = check_approval_lineage_drift(&approval, Some(TrustTier::Medium), 1);
@@ -4937,6 +5034,7 @@ mod tests {
                 counterfactual_review_required: true,
                 ..ApprovalContainmentContext::default()
             }),
+            policy_digest: None,
         };
         let summary = approval.fact_summary();
         assert!(summary.risk_indicators.iter().any(|r| r.contains("trust")));
@@ -4946,5 +5044,123 @@ mod tests {
             .iter()
             .any(|r| r.contains("counterfactual")));
         assert_eq!(summary.requester, "unknown");
+    }
+
+    // ── Policy-digest binding (Ullr T17) ──
+
+    const OTHER_POLICY_DIGEST: &str =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    async fn approved_under(store: &ApprovalStore, digest: Option<&str>) -> String {
+        let id = store
+            .create_with_context(
+                test_action(),
+                "needs review".to_string(),
+                Some("requester".to_string()),
+                Some(sample_session_id()),
+                Some(sample_action_fingerprint()),
+                None,
+                digest.map(str::to_string),
+            )
+            .await
+            .unwrap();
+        store.approve(&id, "reviewer").await.unwrap();
+        id
+    }
+
+    fn digest_test_store(dir: &TempDir) -> ApprovalStore {
+        ApprovalStore::new(
+            dir.path().join("approvals.jsonl"),
+            std::time::Duration::from_secs(900),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_consume_approved_refuses_after_policy_change() {
+        let dir = TempDir::new().unwrap();
+        let store = digest_test_store(&dir);
+        let id = approved_under(&store, Some(TEST_POLICY_DIGEST)).await;
+        let (sid, fp) = (sample_session_id(), sample_action_fingerprint());
+        assert!(!store
+            .consume_approved(&id, Some(&sid), Some(&fp), OTHER_POLICY_DIGEST)
+            .await
+            .unwrap());
+        // Refusal does not consume it: under the original policies it still works.
+        assert!(store
+            .consume_approved(&id, Some(&sid), Some(&fp), TEST_POLICY_DIGEST)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_consume_approved_refuses_approval_without_policy_digest() {
+        let dir = TempDir::new().unwrap();
+        let store = digest_test_store(&dir);
+        let id = approved_under(&store, None).await;
+        let (sid, fp) = (sample_session_id(), sample_action_fingerprint());
+        assert!(!store
+            .consume_approved(&id, Some(&sid), Some(&fp), TEST_POLICY_DIGEST)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_create_does_not_dedup_across_policy_digests() {
+        let dir = TempDir::new().unwrap();
+        let store = digest_test_store(&dir);
+        let create = |digest: &'static str| {
+            store.create_with_context(
+                test_action(),
+                "needs review".to_string(),
+                Some("requester".to_string()),
+                Some(sample_session_id()),
+                Some(sample_action_fingerprint()),
+                None,
+                Some(digest.to_string()),
+            )
+        };
+        let a = create(TEST_POLICY_DIGEST).await.unwrap();
+        let a_again = create(TEST_POLICY_DIGEST).await.unwrap();
+        assert_eq!(a, a_again, "same request under the same policies dedups");
+        let b = create(OTHER_POLICY_DIGEST).await.unwrap();
+        assert_ne!(
+            a, b,
+            "a request after a policy change must get a new approval"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_rejects_malformed_policy_digest() {
+        let dir = TempDir::new().unwrap();
+        let store = digest_test_store(&dir);
+        for bad in ["", "abc", &"g".repeat(64), &"a".repeat(65)] {
+            let r = store
+                .create_with_context(
+                    test_action(),
+                    "needs review".to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(bad.to_string()),
+                )
+                .await;
+            assert!(r.is_err(), "accepted policy digest {bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_policy_digest_matches_requires_a_recorded_equal_digest() {
+        assert!(policy_digest_matches(
+            Some(TEST_POLICY_DIGEST),
+            TEST_POLICY_DIGEST
+        ));
+        assert!(!policy_digest_matches(
+            Some(TEST_POLICY_DIGEST),
+            OTHER_POLICY_DIGEST
+        ));
+        assert!(!policy_digest_matches(None, TEST_POLICY_DIGEST));
+        assert!(!policy_digest_matches(Some(""), ""));
+        assert!(!policy_digest_matches(Some("abc"), TEST_POLICY_DIGEST));
     }
 }

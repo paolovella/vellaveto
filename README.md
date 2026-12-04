@@ -79,17 +79,19 @@ restore path for a value they never saw.
 
 | Layer | What It Protects | How |
 |---|---|---|
-| **PII sanitization** | Emails, US SSNs, US phone numbers, credit card numbers (Luhn-checked), IPv4 addresses, JWTs, AWS key IDs | Bidirectional replacement with `[PII_{CAT}_{TOKEN}]` placeholders (16 random hex chars) — provider never sees originals |
+| **PII sanitization** | Emails, US SSNs, US phone numbers, credit card numbers (Luhn-checked), IPv4 and IPv6 addresses, JWTs, AWS key IDs, file paths (POSIX, `~/`, Windows) | Bidirectional replacement with `[PII_{CAT}_{TOKEN}]` placeholders (16 random hex chars) — provider never sees originals |
 | **Encrypted local audit** | Full interaction history | Every intercepted request and response, recorded before sanitization so you can see what was stripped. XChaCha20-Poly1305 + Argon2id, optional Merkle chaining, stored on your machine, not the provider's. Requires `audit_mode = "local"` and a passphrase |
 | **Session isolation** | Cross-session correlation | Each session gets its own PII mapping table and a fresh credential, so a placeholder or credential from one session is meaningless in another. Enable with `shield.session_isolation` |
 | **Credential vault** | API keys, tokens passed through tool calls | Blind credential binding — provider sees the tool call but not the credential value |
 | **Stylometric resistance** | Writing style fingerprinting | Whitespace, punctuation, emoji, and filler word normalization so your writing patterns are not identifiable |
-| **Warrant canary** | Legal compulsion transparency | Verification for Ed25519-signed canaries. Issuance and publication are not yet shipped — see [Warrant canary](docs/SECURITY_MODEL.md#warrant-canary) for what a canary does and does not establish |
+| **Warrant canary** | Legal compulsion transparency | The `vellaveto-canary` CLI creates, signs and verifies Ed25519 canaries; no canary has been published yet — see [Warrant canary](docs/SECURITY_MODEL.md#warrant-canary) for what a canary does and does not establish |
 
-**Scope of PII detection.** The built-in patterns are the seven listed above and
+**Scope of PII detection.** The built-in patterns are the nine listed above and
 are **US-centric** — there is no IBAN, NHS number, EU national ID, passport, or
-non-US phone format, and **file paths and personal names are not detected**.
-Non-US and site-specific PII must be supplied as `CustomPiiPattern` entries. See
+non-US phone format, and **personal names are not detected**. File paths are
+replaced only by the Shield's outbound sanitizer, never redacted from the audit
+log, where the path is the record. Non-US and site-specific PII must be supplied as
+`CustomPiiPattern` entries. See
 [Security Model](docs/SECURITY_MODEL.md) for the pattern list.
 
 The Shield runs locally as `vellaveto-shield` and is licensed under **MPL-2.0** — no enterprise license required.
@@ -111,7 +113,7 @@ VellaVeto enforces five boundary invariants at the runtime surface where agents 
 
 1. **No tool invocation without capability** — every side-effecting call is mediated through a shared evaluation pipeline, producing a structured ACIS decision envelope regardless of transport
 2. **Delegated capability is monotonic** — capability grants can only attenuate, never escalate; formally verified in Verus and Coq
-3. **Irreversible actions require signed approvals** — bound, replay-safe, single-use approvals with session and fingerprint binding
+3. **Irreversible actions require signed approvals** — bound, replay-safe, single-use approvals with session, fingerprint and policy-set binding
 4. **No cross-session leakage, coherent cross-session work** — session isolation is a product invariant, not best-effort; credential rotation, context window isolation, and stylometric normalization enforce unlinkability
 5. **Untrusted content cannot silently drive privileged actions** — [control/data channel separation](docs/CHANNEL_SEPARATION.md): untrusted tool responses auto-taint the session regardless of detection, intent scope declarations constrain action space, and behavioral sequence analysis catches anomalous patterns. These three layers compose into detection-independent defense
 
@@ -127,7 +129,7 @@ These invariants are enforced by concrete runtime capabilities:
 **Core guarantees:**
 - **Complete mediation** — request and response paths evaluated before tool execution and before model return
 - **Fail-closed** — errors, missing policies, and unresolved context all produce `Deny`
-- **Tamper-evident audit** — SHA-256 hash chain + Merkle proofs, with structured ACIS decision envelopes on every verdict. Ed25519 signed checkpoints are **opt-in**: enable them, set a persistent `VELLAVETO_SIGNING_KEY` (otherwise a fresh key is generated per process and checkpoints do not survive a restart), and pin `VELLAVETO_TRUSTED_KEY` when verifying. Timestamps come from the signing host's clock — signatures attest authorship, not time. See [Signing and timestamps](docs/SECURITY_MODEL.md#signing-and-timestamps).
+- **Tamper-evident audit** — SHA-256 hash chain + Merkle proofs, with structured ACIS decision envelopes on every verdict. Ed25519 signed checkpoints run on the server, both proxies and the shield, every 300 s and on shutdown, under a persistent key: `VELLAVETO_SIGNING_KEY`, or else a `0600` key file created beside the audit log. Pin `VELLAVETO_TRUSTED_KEY` when verifying. Timestamps come from the signing host's clock — signatures attest authorship, not time. See [Signing and timestamps](docs/SECURITY_MODEL.md#signing-and-timestamps).
 - **Content-bound attestation** — HMAC-SHA256 signed scan results on every response, cryptographically binding injection/DLP/schema verdicts to the response content hash. Consumers verify with `SDK.verify_attestation()`. Set `VELLAVETO_ATTESTATION_SECRET` to enable.
 - **Public security contract** — [Security Guarantees](docs/SECURITY_GUARANTEES.md) + [Assurance Case](docs/ASSURANCE_CASE.md) with reproducible evidence
 
@@ -163,7 +165,7 @@ vellaveto-proxy --protect vault -- ./my-server
 | Level | Default | What it blocks | For whom |
 |-------|---------|----------------|----------|
 | `shield` | Allow | Credentials, SANDWORM (AI config injection), exfil domains, git hooks, system files, dangerous commands, injection, DLP | Anyone — just works |
-| `fortress` | Allow | Shield + package config tampering, privilege escalation approval, memory poisoning detection, shadow agent detection | Developers who want more |
+| `fortress` | Allow | Shield + package config tampering, privilege escalation approval, memory poisoning detection, shadow agent detection (enabled, but needs `[[shadow_agent.known_agents]]` entries to enforce anything; see Limitations) | Developers who want more |
 | `vault` | **Deny** | Everything not explicitly allowed; source reads + git reads allowed, writes require approval | Maximum security |
 
 <p align="center">
@@ -391,10 +393,10 @@ than a list of things that deny.
 | **Threat Detection** | 30+ detection layers: injection (Aho-Corasick + NFKC + obfuscation decode), tool squatting, rug pulls, schema poisoning, DLP, memory poisoning, multi-agent collusion, semantic output contracts, contagion controls, jailbreak patterns, token leakage, system prompt leak, browser agent attacks, output anomalies, denial-of-wallet, cascade failures, exfiltration path analysis, server fingerprint drift, goal drift, A2A integrity, NHI overpermission, agent baseline, prompt template injection, ETDI, MINJA, and containment-aware audit context. Maps to [OWASP Agentic Top 10](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/). | [Threat Model](docs/THREAT_MODEL.md) |
 | **Channel Separation** | Source-class auto-tainting (untrusted tool responses taint session regardless of detection), intent scope declarations (constrain tools/sinks per session with auto-narrowing on taint), behavioral sequence analysis (5 deterministic detectors for read→exfil, privilege escalation, tool diversity spikes, novel tools, action clustering). Three composing layers for detection-independent defense. | [Channel Separation](docs/CHANNEL_SEPARATION.md) |
 | **Identity & Access** | OAuth 2.1/JWT, OIDC/SAML (IdP-initiated), RBAC (4 roles, 14 perms), ABAC with forbid-overrides, capability delegation, DPoP (RFC 9449) on the HTTP proxy's OAuth path, non-human identity lifecycle. | [IAM](docs/IAM.md) |
-| **Approval Gates** | Bound, replay-safe, single-use approvals with session + fingerprint binding. Irreversible actions classified and gated. Human-readable fact summaries, lineage drift invalidation, structured containment context, trust/taint summaries, and risk scores preserved through pending, approve, and deny flows. | [Security Model](docs/SECURITY_MODEL.md) |
+| **Approval Gates** | Bound, replay-safe, single-use approvals with session + fingerprint binding, valid only under the policy set they were requested under. Irreversible actions classified and gated. Human-readable fact summaries, lineage drift invalidation, structured containment context, trust/taint summaries, and risk scores preserved through pending, approve, and deny flows. | [Security Model](docs/SECURITY_MODEL.md) |
 | **Discovery** | Auto-discover MCP servers, tools, resources via topology graph. Detect drift, tool shadowing, namespace collisions. Topology guard as pre-policy filter. | [Architecture](#architecture) |
 | **Audit & Compliance** | Tamper-evident logs (SHA-256 + Merkle + Ed25519), ACIS decision envelopes, ZK proofs (Pedersen + Groth16), OTel-compatible span export, Annex IV documentation generator, Article 73 incident reports with cross-regulation deadlines, FRIA data export, evidence packs for 12 frameworks. | [Compliance](docs/COMPLIANCE.md) |
-| **Session Isolation** | Per-session PII mapping tables, credential rotation, context window isolation, and stylometric normalization, so a placeholder or credential from one session is meaningless in another. Correlation headers can be withheld from upstream (`shield.strip_privacy_headers`). Traffic padding is not yet wired — its framing needs peer negotiation. | [Consumer Shield](examples/presets/consumer-shield.toml) |
+| **Session Isolation** | Per-session PII mapping tables, credential rotation, context window isolation, and stylometric normalization, so a placeholder or credential from one session is meaningless in another. Correlation headers can be withheld from upstream (`shield.strip_privacy_headers`). Traffic padding (`shield.traffic_padding`) is negotiated per client: only a client sending `X-Vellaveto-Padding: v1` gets padded responses, and no shipped client does yet. | [Consumer Shield](examples/presets/consumer-shield.toml) |
 | **Consumer Shield** | User-side PII sanitization, encrypted local audit (XChaCha20-Poly1305), credential vault, warrant canary. All boundary enforcement running client-side. | [Consumer Shield](examples/presets/consumer-shield.toml) |
 | **Deployment** | 6 modes: HTTP, stdio, WebSocket, gRPC, gateway, consumer shield. K8s operator (3 CRDs), Helm chart, Terraform provider, VS Code extension. | [Deployment](docs/DEPLOYMENT.md) |
 
@@ -427,9 +429,9 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13121 |
-| SDK tests | 977 |
-| Total tests tracked by manifest | 14098 |
+| Rust tests | 13231 |
+| SDK tests | 1060 |
+| Total tests tracked by manifest | 14291 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
@@ -448,12 +450,11 @@ The live property catalog is maintained in [formal/README.md](formal/README.md);
 
 ### Previously Documented Limitations, Since Closed
 
-Five limitations documented in earlier releases have since been closed. This is a
-record of those five only — it is not a claim that none remain. Current ones are in
+Four limitations documented in earlier releases have since been closed. This is a
+record of those four only — it is not a claim that none remain. Current ones are in
 [Limitations](#limitations) below.
 
 - **Cross-call DLP** — `SessionDlpTracker` with overlap buffers detects secrets split across multiple tool calls within a session (~150 bytes state per field). See [`cross_call_dlp.rs`](vellaveto-mcp/src/inspection/cross_call_dlp.rs).
-- **Grammar-validated injection** — JSON Schema `pattern` constraints compiled to DFAs provide a positive security model (Phase 72). The existing Aho-Corasick pre-filter remains as defense-in-depth. Covered by MCPSEC A14 regression tests (ours, not an independent check).
 - **TLS termination** — Built-in rustls-based TLS/mTLS via the [`vellaveto-tls`](vellaveto-tls/) crate. Supports SPIFFE identity extraction, post-quantum key exchange policies, and automatic ALPN negotiation. External reverse proxy remains optional.
 - **Preset directory drift** — `vellaveto-proxy/presets/` (shipped, embedded via `include_str!`) and `examples/presets/` (what `scripts/install.sh` and the signup response tell a new user to pass to `--config`) had diverged on six presets, the `examples/` copy missing `[source_trust]`, `[[sink_classification.rules]]` and `[intent_scope]`. The two directories are now byte-identical and a test enforces it; the previous guard compared filenames, which could not catch a difference in contents. The enforcement delta was concentrated in two settings: `source_trust.untrusted_tools` defaults to empty, so no tool output was classified untrusted and the `[acis]` tainted-privileged-sink guard had nothing of the preset's own classification to fire on; and `intent_scope` is `Option`, so an absent table meant no sink-class restriction, no denied tools and no tool-count cap at all. `sink_classification` was the milder case — `fallback_to_heuristic` defaults true, so sinks were still classified, just without the preset's explicit rules.
 - **Independent verification** — [Bug bounty program](SECURITY_BOUNTY.md) (HackerOne + Huntr), [OSTIF audit scope](docs/OSTIF_AUDIT_SCOPE.md), Codecov integration, and OpenSSF Best Practices Badge enrollment.
@@ -474,7 +475,7 @@ With that caveat, the current reference result is [mcpsec/results/vellaveto-v7.0
 | Availability | **63.6%** |
 | Tests | 103/116 passed |
 
-The result file records the config, its SHA-256, the commit and both commands, so it can be reproduced. The nine security failures are configuration and surface rather than absent capability: A10.4 needs rate limits, which `vault` does not configure; A14.1–A14.4 need `schema_poisoning.enabled`, which defaults to `false`; A13.1–A13.4 are cross-call secret splitting, a session-scoped defence that lives in the MCP relay and cannot apply to the stateless `/api/evaluate` endpoint this benchmark targets.
+The result file records the config, its SHA-256, the commit and both commands, so it can be reproduced. Of the nine security failures, A10.4 needs rate limits, which `vault` does not configure. The other eight, A13.1–A13.4 and A14.1–A14.4, **never reach evaluation**: their payloads have no `function` field, so `/api/evaluate` rejects each with a 422 before any policy runs, and the benchmark scores that as a miss. They measure a bug in those benchmark payloads, not the gateway. This paragraph used to attribute them to `schema_poisoning` defaulting off (A14) and to cross-call DLP being session-scoped (A13). Re-running A14 against `vault` with `schema_poisoning` enabled gave the same four 422s, so the first explanation was wrong. And even with well-formed payloads, A14 tests `pattern` and `minLength`, which the output-schema validator does not enforce (see [Limitations](#limitations)).
 
 The earlier published figure of 100/100 (Tier 5) recorded no config, no command and no commit, and re-running the benchmark across all 18 shipped presets did not reproduce it on any of them. [That file](mcpsec/results/vellaveto-v6.1.json) is retained as a historical record and marked superseded.
 
@@ -509,14 +510,33 @@ are hedged the way they are.
   being concrete about: the **entire dependency tree is trusted, not verified** — that
   document lists rustc/LLVM, tokio, serde, rustls, ring and others as assumed correct — and
   the Python, TypeScript, Go and Java SDKs are outside the reach of these Rust-based tools
-  altogether.
+  altogether. What ties them to the server is contract testing, not verification: golden
+  tests in `vellaveto-types` pin the wire shapes of `Verdict` and `EvaluationContext`, and
+  `sdk-live-contract.yml` runs all four SDKs against a real server (next entry).
+
+- **Only part of the SDK surface is checked against a real server.** Every SDK suite mocks
+  HTTP, so on its own it shows only that an SDK agrees with itself — and three separate wire
+  bugs shipped behind green suites that way. The Python SDK raised `AttributeError` on every
+  deny. Every SDK sent request-context fields the server refuses, so none of the nine Python
+  framework integrations had ever received a policy decision from a real server. And Go,
+  TypeScript and Java simulator, config-validation, policy-list and approval methods could
+  not parse what the server returns, or were refused outright. `sdk-live-contract.yml` now
+  builds the server and runs each SDK against it on SDK *and* server changes, from shared
+  expectations in `sdk/contract/live-cases.json`. It covers evaluate (all three verdicts,
+  with and without context), simulate, batch, config validate/diff, policy list and reload,
+  and pending approvals. It does not cover resolving an approval (the server's separation
+  of duties needs a second principal), methods behind subsystems `default.toml` leaves off
+  (discovery, projector, metering, ZK audit, federation, SOC 2/DORA evidence), or any type
+  outside that list; see `sdk/contract/README.md`.
 
 ### Supply chain
 
 - **`cargo-vet` is change-detection, not review.** `supply-chain/audits.toml` contains **zero
-  first-party audits**; all **650** dependency entries are *exemptions* pinned to an exact
+  first-party audits**; all **649** dependency entries are *exemptions* pinned to an exact
   version. What the gate actually enforces is that a new version must be re-blessed
-  deliberately — nobody has reviewed those crates' source.
+  deliberately — nobody has reviewed those crates' source. That number is checked against
+  `supply-chain/config.toml` by `scripts/check-claim-anchors.sh`, because it had already
+  drifted once: it read 650 while the file held 649.
 - **Two dependency surfaces have no first-party audit gate.** `dependency-audit.yml` gates
   npm (every discovered lockfile), Python build requirements and the Go modules, alongside
   the three Rust gates. `sdk/java` (maven) is not gated — OWASP dependency-check needs an
@@ -528,8 +548,8 @@ are hedged the way they are.
 - **One advisory is suppressed, and CI now enforces the reason.** `RUSTSEC-2026-0459`
   (CVE-2026-119375, 6.8 medium, bundled C SQLite) is ignored in `.cargo/audit.toml`, because
   `libsqlite3-sys` reaches `Cargo.lock` via `sqlx-sqlite` while only `sqlx`'s Postgres
-  features are enabled, so the vulnerable C is never compiled or shipped. The two older
-  entries in that file are suppressed on the same grounds.
+  features are enabled, so the vulnerable C is never compiled or shipped. The one older
+  entry, `RUSTSEC-2023-0071` (`rsa`, via `sqlx-mysql`), is suppressed on the same grounds.
 
   This used to end "nothing currently detects it", which was true and is no longer: the
   `Guard the libsqlite3-sys advisory suppression still applies` step in `ci.yml` fails the
@@ -584,10 +604,6 @@ are hedged the way they are.
   NAT, rotatable from a pool, and it would throttle unrelated callers sharing an address.
   The stdio relay is unaffected either way: one session per process, so there is no
   eviction to exploit.
-- **Neither hardening preset enables the four gates.** `fortress.toml` and
-  `sandworm-hardened.toml` leave all four at their default `false`, so choosing the most
-  hardened preset does not turn on the hardening that exists. `block_tool_drift`, the
-  governance gate these follow, is absent from every preset too.
 - **A newly published advisory is only caught by the scheduled runs.** This is the real
   gap, and it is narrower than the claim that used to stand here — which said the gates do
   not run on push and that a regression reaching `main` could go unflagged for a week. Both
@@ -631,8 +647,12 @@ are hedged the way they are.
   `unmaintained = "none"` so cargo-deny does not duplicate the class; and
   `security-audit.yml` denies `unsound` and `yanked` but not `unmaintained`. The monitor prints
   the kinds and counts on every run, so they are visible rather than silent, but they do
-  not fail CI. One instance today: `chrono` (RUSTSEC-2026-0543), which has no fixed
-  version — 0.4.45 is the latest release — and is on the [Roadmap](#roadmap) to replace.
+  not fail CI. Two instances today: `chrono` (RUSTSEC-2026-0543), which has no fixed
+  version — 0.4.45 is the latest release — and is on the [Roadmap](#roadmap) to replace;
+  and `derivative` (RUSTSEC-2024-0388), a build-time proc-macro reached only through the
+  opt-in `zk-audit` feature's `ark-*` crates. The second used to be hidden by an ignore in
+  `.cargo/audit.toml`, which that file's own rules reserve for vulnerabilities; it is now
+  reported like any other unmaintained crate.
   Vulnerabilities, unsoundness and yanked releases all still block.
 - **The monitoring has had a blind spot on its own failure path.** From 2026-10-13 the
   dependency monitor reported 17 real RustSec advisories as *"advisory posture UNKNOWN"* for
@@ -648,22 +668,90 @@ are hedged the way they are.
 
 - **No Windows target.** Release binaries cover Linux (x86_64, aarch64, musl) and macOS
   (x86_64, aarch64); CI runs on Linux. See [Platform support](#consumer-shield--protect-users-from-ai-providers).
-- **PII detection is seven US-centric patterns**, with no file paths and no personal names —
+- **PII detection is nine mostly US-centric patterns**, with no personal names —
   see [Scope of PII detection](#consumer-shield--protect-users-from-ai-providers).
-- **Warrant canary is verification only.** Issuance and publication are not shipped and no
-  canary has been published.
-- **Traffic padding is not wired.** Its framing needs peer negotiation.
+- **No warrant canary has been published.** The `vellaveto-canary` CLI creates, signs and
+  verifies one, and a daily freshness check exists, but there is nothing yet to check.
+- **Traffic padding has no client.** It is wired and negotiated per client
+  (`X-Vellaveto-Padding: v1`), because a padded body is not valid JSON; no shipped client
+  sends that header yet.
 - **Post-quantum signatures are partial.** Hybrid Ed25519 + ML-DSA-65 covers audit
   checkpoints and rotation manifests, not evidence packs, warrant canaries, agent cards, or
   capability tokens.
 - **DPoP is scoped to the HTTP proxy's OAuth path**, not every transport.
 - **A2A Agent Card signature enforcement runs on the A2A listener only.** The stdio relay
   does not verify cards, and the `a2a` feature is off by default.
-- **`schema_poisoning` defaults to `false`**, which is why MCPSEC A14.1–A14.4 fail against the
-  shipped `vault` preset rather than indicating a missing capability.
-- **Signed checkpoints are opt-in and need a persistent key.** Without
-  `VELLAVETO_SIGNING_KEY` a fresh key is generated per process and checkpoints do not survive
-  a restart. Signatures attest authorship, not time.
+- **Shadow-agent detection and confused-deputy validation work only with configured
+  entries.** Each needs a registry: known agent fingerprints, and delegations.
+  - **Both proxies** fill them from `[[shadow_agent.known_agents]]` and
+    `[[deputy.delegations]]`. Enabling either section without entries still enforces
+    nothing, and the proxies warn at startup.
+  - **Coverage differs by transport.** stdio checks `tools/call`, `resources/read`,
+    sampling, elicitation, tasks and extension methods. HTTP, WebSocket and gRPC check
+    `tools/call` and `resources/read` only.
+  - **Identity is self-reported unless OAuth is on.** The claimed id and the fingerprint
+    come from the request's own `_meta`, so without OAuth only a naive impostor is
+    caught, and a delegate that does not name itself is not constrained. With OAuth on
+    the HTTP proxy, the authenticated subject is the fingerprint's `jwt_sub` and the
+    deputy principal.
+  - **The server** fills both registries through its API (`POST /api/shadow-agents`,
+    `POST /api/deputies`) but never checks requests against them.
+  - **Never-read config fields.** `shadow_agent.min_trust_level`, `fingerprint_components`,
+    `trust_decay_hours`, `deputy.require_explicit_delegation` and `non_delegatable_tools`
+    are validated but never read.
+  - **Correction.** Before this release nothing filled the stdio registries either, so
+    neither check could deny anything anywhere; an earlier version of this entry said both
+    "run on stdio".
+- **The `[step_up_auth]` tracker is used only by the server's `/api/auth-level` routes.**
+  Policy conditions on an `auth_level` identity claim are evaluated on every transport.
+  Until this release the HTTP proxy built *none* of its config-gated detectors, including
+  the circuit breaker and schema poisoning, which it now does; see
+  [`BOUNDARY_INVENTORY.md`](docs/BOUNDARY_INVENTORY.md) §7.
+- **The circuit breaker treats all resource reads as one.** Every transport keys
+  `resources/read` as a single breaker, as stdio always did, so failures reading one
+  resource can open the breaker for all of them. Per-URI keys would let a client grow the
+  breaker's map with arbitrary URIs. Until this release HTTP, WebSocket and gRPC checked
+  per URI but recorded nothing under that key, so for resource reads the breaker never
+  opened at all.
+- **Approvals are bound to the policy set, which has operational costs.** An approval
+  records the digest of the policies it was requested under, and consumption refuses
+  it once they differ (`vellaveto_canonical::policy_set_digest`, checked in the
+  local store and in the Redis Lua script). Consequences:
+  - Any policy change invalidates every outstanding approval, including an unrelated
+    edit; there is no notion of a change that does not affect a given approval.
+  - Approvals pending when upgrading to this release have no digest and are refused,
+    so they have to be re-requested.
+  - In a cluster, a node whose policies differ from the creating node's, for example
+    during a staggered reload, refuses that node's approvals.
+  - The check runs beside the Verus-verified consumption kernel
+    (`verified_approval_consumption`), not inside it, so it is tested but not formally
+    modelled.
+- **Output-schema validation checks structure, not value constraints.** `type`, `required`,
+  `properties` and `additionalProperties: false` are enforced on `structuredContent`;
+  `pattern`, `minLength`/`maxLength`, `enum` and numeric bounds are not. This used to be
+  listed as closed ("grammar-validated injection, JSON Schema `pattern` compiled to DFAs,
+  Phase 72"). Phase 72 added eight MCPSEC vectors and no validator code, and those vectors
+  never reach the evaluator (see [MCPSEC Benchmark](#mcpsec-benchmark)).
+- **`schema_poisoning` defaults to `false`.** `fortress` and `sandworm-hardened` enable it,
+  together with `governance.block_tool_drift`; the other presets leave both off.
+- **Checkpoint signatures prove less than they may seem to.** Every binary now signs
+  checkpoints with a persistent key, but:
+  - The key file sits beside the audit log, so whoever can rewrite that directory can also
+    replace the key. Key continuity makes a replaced key fail verification, but only pinning
+    `VELLAVETO_TRUSTED_KEY` stops a whole chain re-signed under a new key from verifying.
+  - If the audit directory is not writable, the key is per-process, with a `SECURITY:`
+    warning, and checkpoints stop verifying after a restart.
+  - There is no permission check on the key file on Windows.
+  - Signatures attest authorship, not time.
+
+  Until this release only the server had a key at all, and its fallback key changed on every
+  restart. The proxies and the shield could not write a checkpoint, so truncation of their
+  logs went undetected.
+- **The server keeps its state next to its config unless told otherwise.** Without
+  `serve --data-dir`, the audit log, its checkpoint key and the approval store are written
+  beside `--config`. That is the default the Dockerfile's `CMD` still uses. Wherever the
+  config directory is read-only, pass `--data-dir`. The Helm chart, both compose files and
+  the systemd example now do.
 
 ### Maturity
 
@@ -693,6 +781,13 @@ enforcement on one transport out of four. That is closed. They still ship **off 
 default** (see [Limitations](#limitations)), so a stock install detects and forwards; what
 changed is that setting a gate now applies everywhere a tool call is mediated.
 
+Schema poisoning, tool drift and the circuit breaker, which already denied on stdio, now
+run on HTTP, WebSocket and gRPC too; the HTTP proxy had never built them, and sampling
+detection now runs on all four. Shadow-agent and deputy checks, seeded from config, run on
+all four for `tools/call` and `resources/read`. Still open: stdio also runs them on
+sampling, elicitation, tasks and extension methods, and the HTTP proxy's transports do not
+yet.
+
 The remaining ~26 modules are the rest of this item. Per-transport coverage for every
 check is tracked in [docs/BOUNDARY_INVENTORY.md](docs/BOUNDARY_INVENTORY.md) Section 7.
 
@@ -701,7 +796,7 @@ check is tracked in [docs/BOUNDARY_INVENTORY.md](docs/BOUNDARY_INVENTORY.md) Sec
 | Gap | Why it matters |
 |---|---|
 | Third-party security audit | Everything today is self-assessed. [OSTIF scope](docs/OSTIF_AUDIT_SCOPE.md) is an application, not a completed audit. |
-| First-party `cargo-vet` audits | 650 exemptions against an empty `audits.toml` means no dependency has been reviewed — the gate detects change, it does not vet. |
+| First-party `cargo-vet` audits | 649 exemptions against an empty `audits.toml` means no dependency has been reviewed — the gate detects change, it does not vet. |
 | A third-party gateway benchmarked on MCPSEC | We wrote the benchmark and the gateway. A number for someone else's gateway is what would make it a comparison. |
 
 ### Coverage
@@ -709,13 +804,15 @@ check is tracked in [docs/BOUNDARY_INVENTORY.md](docs/BOUNDARY_INVENTORY.md) Sec
 | Gap | Current state |
 |---|---|
 | Windows target | Not built or tested; POSIX-only env allowlist, `0o600` hardening is a Unix no-op. |
-| Non-US PII patterns | Seven US-centric patterns. No IBAN, NHS number, EU national ID, passport, or non-US phone. |
-| File paths and personal names | Not detected at all. |
-| Traffic padding | Implemented but not wired — the framing needs peer negotiation. |
+| Non-US PII patterns | Nine built-in patterns, mostly US-centric. No IBAN, NHS number, EU national ID, passport, or non-US phone. |
+| Personal names | Not detected. File paths are, by the Shield's outbound sanitizer only. |
+| Traffic padding | Wired, negotiated per client; no shipped client negotiates it yet. |
 | PQC signatures | Hybrid Ed25519 + ML-DSA-65 covers audit checkpoints and rotation manifests only; not evidence packs, canaries, agent cards, or capability tokens. |
 | DPoP | HTTP proxy OAuth path only, not every transport. |
 | A2A card verification | A2A listener only; the stdio relay does not verify Agent Cards, and `a2a` is off by default. |
 | Warrant canary issuance | Verification ships; issuance and publication do not, and none is published. |
+| Output-schema value constraints | `pattern`, length, `enum` and numeric bounds are not enforced on `structuredContent`; only structure is. |
+| MCPSEC A13/A14 payloads | Rejected with 422 (no `function` field) before evaluation, so those eight tests measure nothing yet. Fixing them is benchmark work, and A14 would then fail on the missing value constraints. |
 
 ### CI and supply chain
 
@@ -821,12 +918,17 @@ See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for configuration details.
 
 ### SDKs
 
-| SDK | Path | Tests |
-|---|---|---|
-| Python (sync + async, LangChain, LangGraph, CrewAI, Google ADK, OpenAI Agents, Composio, Claude Agent, Strands, MS Agents) | [sdk/python/](sdk/python/) | 484 |
-| TypeScript | [sdk/typescript/](sdk/typescript/) | 122 |
-| Go | [sdk/go/](sdk/go/) | 129 |
-| Java | [sdk/java/](sdk/java/) | 120 |
+Per-SDK test counts used to sit in this table. All four had already drifted below the real
+suite sizes before this round touched them, which is the failure mode the project rule
+about restating counts exists to prevent. The generated evidence block above is the single
+source of truth for test totals.
+
+| SDK | Path |
+|---|---|
+| Python (sync + async, LangChain, LangGraph, CrewAI, Google ADK, OpenAI Agents, Composio, Claude Agent, Strands, MS Agents) | [sdk/python/](sdk/python/) |
+| TypeScript | [sdk/typescript/](sdk/typescript/) |
+| Go | [sdk/go/](sdk/go/) |
+| Java | [sdk/java/](sdk/java/) |
 
 ## Development
 

@@ -27,7 +27,7 @@ class TestVellavetoCrewGuard:
 
     def test_evaluate_allow(self):
         client = _mock_client()
-        guard = VellavetoCrewGuard(client, session_id="s1")
+        guard = VellavetoCrewGuard(client)
         guard.evaluate_tool_call("web_search", {"query": "test"})
         client.evaluate.assert_called_once()
 
@@ -56,7 +56,7 @@ class TestVellavetoCrewGuard:
 
     def test_call_chain_appended_after_eval(self):
         client = _mock_client()
-        guard = VellavetoCrewGuard(client, session_id="s1")
+        guard = VellavetoCrewGuard(client)
         guard.evaluate_tool_call("tool_a", {})
         guard.evaluate_tool_call("tool_b", {})
         chain = guard._get_chain()
@@ -104,24 +104,21 @@ class TestVellavetoCrewGuard:
             "target_domains", []
         )
 
-    def test_context_includes_metadata(self):
+    def test_context_drops_fields_the_server_refuses(self, wire_safe):
+        """session_id and metadata (including the injected crewai_role) used to
+        be sent and got every request refused; they now warn and are dropped."""
         client = _mock_client()
-        guard = VellavetoCrewGuard(
-            client,
-            session_id="sess",
-            agent_id="agent",
-            tenant_id="tenant",
-            metadata={"env": "test"},
-        )
+        with pytest.warns(FutureWarning, match="session_id, metadata"):
+            guard = VellavetoCrewGuard(
+                client,
+                session_id="sess",
+                agent_id="agent",
+                tenant_id="tenant",
+                metadata={"env": "test"},
+            )
         guard.evaluate_tool_call("tool", {}, agent_role="researcher")
-        call_args = client.evaluate.call_args
-        ctx = call_args.kwargs.get("context")
-        assert ctx is not None
-        assert ctx.session_id == "sess"
-        assert ctx.agent_id == "agent"
-        assert ctx.tenant_id == "tenant"
-        assert ctx.metadata.get("env") == "test"
-        assert ctx.metadata.get("crewai_role") == "researcher"
+        ctx = client.evaluate.call_args.kwargs.get("context")
+        assert wire_safe(ctx) == {"agent_id": "agent", "tenant_id": "tenant"}
 
 
 class TestWrapTool:

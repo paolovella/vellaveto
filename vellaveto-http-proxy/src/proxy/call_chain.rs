@@ -113,6 +113,23 @@ pub fn take_tracked_tool_call(
         .and_then(|mut s| s.pending_tool_calls.remove(&id_key))
 }
 
+/// Look up the tracked tool name for a JSON-RPC response id without consuming it.
+///
+/// For callers that only need the name (circuit-breaker outcome recording) and
+/// must not change what a later `take_tracked_tool_call` sees: consuming the
+/// entry early would let a decoy event with the same id strip the tool context
+/// from the event that carries `structuredContent`.
+pub fn peek_tracked_tool_call(
+    sessions: &SessionStore,
+    session_id: &str,
+    response_id: Option<&Value>,
+) -> Option<String> {
+    let id_key = response_id.and_then(jsonrpc_id_key)?;
+    sessions
+        .get_mut(session_id)
+        .and_then(|s| s.pending_tool_calls.get(&id_key).cloned())
+}
+
 /// Build an `EvaluationContext` from the current session state.
 pub fn build_evaluation_context(
     sessions: &SessionStore,

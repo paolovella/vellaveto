@@ -7,7 +7,426 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### BREAKING CHANGES
+
+- **Go and Java: `ValidateConfig`/`validateConfig`, `DiffConfigs`/`diffConfigs` and the
+  `policyConfig` argument of `BatchEvaluate`/`batchEvaluate` now take TOML policy text**
+  (`string`/`String`) instead of a map. The server accepts only TOML text there and refused
+  the map with 422, so validate and diff could not succeed against any server; the only code
+  this breaks at compile time is code that was failing on every call. TypeScript already took
+  a string. Go's `BatchEvaluate` takes `""` for "use the server's policies"; Java takes `null`.
+
+### Fixed
+
+- **The Helm chart's server could not start, and nowhere in it could persist an audit
+  log.**
+  - It passed `--bind "0.0.0.0:<port>"`, but `--bind` takes only an address (the port is
+    `--port`). The server tried to bind `0.0.0.0:<port>:3000` and exited with "Failed to
+    bind to address", which was reproduced with the real binary. The docs' systemd unit had
+    the same bug.
+  - Even started, the server wrote `audit.log`, its checkpoint key and `approvals.jsonl`
+    beside `--config`. In the chart that is the read-only ConfigMap mount, not the PVC
+    the chart persists and the log shipper tails. The `vellaveto.audit.logPath` value was
+    never rendered.
+
+  New `serve --data-dir <DIR>` puts the server's state in `DIR`; the default is unchanged
+  (the config's directory). The chart, the systemd example and both compose files pass
+  it.
+  - Both compose services had read-only root filesystems with their state off the volume.
+  - The compose HTTP proxy service also never passed the required `--upstream`, so it
+    could not start. It now takes `VELLAVETO_UPSTREAM_URL`, defaulting to a placeholder.
+
+  Tests and checks:
+  - `server_writes_its_state_to_data_dir` runs the real binary and checks where the
+    files land. It fails when the flag is ignored.
+  - `scripts/check-helm-secure-defaults.sh` now asserts `--data-dir` and an address-only
+    `--bind` in both the Deployment and StatefulSet renders.
+
+  The chart itself was not rendered locally, because Helm could not be installed in this
+  environment; the "Helm Chart" CI job runs `helm lint` and that script.
+
+- **SDK methods that could not parse a real server's responses.** Found by running each SDK
+  against `vellaveto serve --config examples/default.toml` (see Added):
+  - Go `Simulate` and `BatchEvaluate` failed to decode every `Deny` and `RequireApproval`
+    verdict (`cannot unmarshal object into ... of type vellaveto.Verdict`), and returned
+    `"Allow"`, which is not equal to `VerdictAllow`. Both now use the strict one-key verdict
+    parser `Evaluate` uses, and carry the verdict's `Reason`.
+  - TypeScript `simulate()` and `batchEvaluate()` returned the raw `"Allow"` /
+    `{"Deny": {...}}` under the `Verdict` type, so the result never equalled `Verdict.Allow`
+    or `Verdict.Deny`. Normalized the same way, with `reason`.
+  - Go `ListPolicies` failed on every server with a conditional policy -- including the
+    default config -- because `policy_type` arrives as `{"Conditional": {...}}`. TypeScript
+    returned that object under a `string` type. Both now return the variant name, and refuse
+    an ambiguous one.
+  - Go and Java `ListPendingApprovals`/`listPendingApprovals` failed on every call, and
+    TypeScript returned the wrapper object under `Approval[]`, because the server wraps the
+    list as `{"approvals": [...], "count", "total", "truncated"}`. All three unwrap it, as
+    Python already did; a bare list is still accepted, and any other shape is an error rather
+    than an empty list.
+  - Go `ReloadPolicies().Count` was always 0, and TypeScript `reloadPolicies().count` always
+    `undefined`, because the server reports the count as `reloaded`. Go's own comment said the
+    field existed so callers could verify the reload.
+
+  None of these are on the enforcement path: `evaluate` was correct in all four SDKs. Each
+  passed its SDK's suite because the fixtures were written to match the client -- Go's
+  reload tests asserted a `count` field the server has never sent. Each fix comes with a test
+  that serves the payload captured from the real server, shown failing with the fix removed.
+
+### Added
+
+- **An execution/decision cross-check for the HTTP proxy.**
+  `every_upstream_execution_is_backed_by_exactly_one_allow_*` sends allowed, denied,
+  unknown, replayed-id and resource-read calls through the proxy to an upstream that
+  records what it actually ran, then compares that against the audit log: every
+  execution must match exactly one Allow, and no denied call may run. It runs on the
+  default path and with cross-transport fallback against a slow upstream. Shown failing
+  with either Security fix above removed. Asserting on the proxy's response could not
+  catch either bug: a duplicated call looked like one failed call, and a missing audit
+  entry changed nothing the client sees. This is Ullr-AI's "policy bypass" metric applied
+  to Vellaveto.
+
+- **The execution/decision cross-check now covers stdio, WebSocket and gRPC.** Same corpus
+  and assertions as the HTTP check, per transport: WebSocket in `proxy_integration.rs`
+  against a recording WebSocket upstream; gRPC in `grpc/tests.rs` (`--features grpc`,
+  which CI runs in its own matrix entry) through `McpGrpcService::call`; and stdio in the
+  new `vellaveto-proxy/tests/execution_cross_check.rs`, which runs the real
+  `vellaveto-proxy` binary in front of a POSIX-shell child that logs every line it
+  receives -- the first test of the stdio binary end to end. All three passed on their
+  first run: unlike HTTP, they already recorded every allow and forwarded each call once.
+  Each is shown failing when its transport's allow record is replaced by a Deny. A first
+  gRPC mutation hit the wrong one of the file's six identical audit blocks and the test
+  stayed green; the `tools/call` block was then located by handler and mutated, and it
+  failed. Recorded because a mutation that survives is only evidence once you know what
+  it changed.
+
+- **`sdk-live-contract.yml`: the four SDKs against a real server.** Builds the server from
+  the same commit, starts it with `examples/default.toml` and a random API key, and runs a
+  live test in each SDK against shared expectations in `sdk/contract/live-cases.json`:
+  evaluate (all three verdicts, with and without context), simulate, batch, config
+  validate/diff, policy list and reload, and pending approvals. Unlike the per-SDK workflows
+  it triggers on server crate changes too. The live tests skip without
+  `VELLAVETO_LIVE_URL`, but fail rather than skip under `VELLAVETO_LIVE_REQUIRED=1`, which the
+  workflow sets. `scripts/check-sdk-live-contract.sh`, run from `ci.yml`, fails if the
+  triggers narrow, a live test stops being run, or that flag is dropped. Run against the
+  Python SDK from before the two previous fixes, its live test fails with both the
+  `AttributeError` and the 422; the Go, TypeScript and Java live tests fail on this round's
+  bugs with the fixes removed. Not covered:
+  resolving an approval (separation of duties needs a second principal), and methods behind
+  subsystems the default config leaves off; see `sdk/contract/README.md`.
+
 ### Security
+
+- **Shadow-agent and deputy checks now run on HTTP, WebSocket and gRPC, for `tools/call`
+  and `resources/read`.** `vellaveto-http-proxy` left both detectors `None`; it now
+  builds them from config with the same seeding as stdio (next entry), and warns when a
+  section is enabled with no entries.
+  - One helper, `check_agent_identity`, runs both checks on all three transports, with
+    stdio's audit events (`shadow_agent_detected`, `deputy_validation_failed`). On
+    `resources/read` the deputy tool name is `resources/read`, as on stdio.
+  - The claimed id and fingerprint come from `_meta`, read by the new shared module
+    `vellaveto_mcp::agent_meta`, which the stdio relay now uses too.
+  - With OAuth on, the authenticated subject replaces `_meta` as the fingerprint's
+    `jwt_sub` and as the deputy principal; for the deputy principal, a session's agent
+    identity outranks both. Without OAuth, identity is self-reported, as on stdio.
+  - Not yet covered on these transports: sampling, elicitation, tasks and extension
+    methods, which stdio also checks.
+  - `step_up_auth` is now the only config-gated detector the proxy warns it does not
+    enforce.
+
+  Tests:
+  - For each transport and detector: a deny case (mismatched fingerprint; tool outside
+    the delegation) that is not forwarded, and controls (matching fingerprint, delegated
+    tool, no detector) that are. One test per transport covers `resources/read`.
+  - `test_grpc_identity_checks_use_the_oauth_subject` checks that the OAuth subject wins
+    over `_meta` for both checks.
+  - Each deny case fails with the check disabled. The resource-read tests fail with only
+    the `resources/read` checks disabled, and the OAuth test fails when either
+    precedence rule is reversed.
+- **Shadow-agent and deputy checks can now fire on stdio, from registries seeded by
+  config.** Both ran on stdio against registries nothing filled, so neither could deny
+  anything.
+  - New `[[shadow_agent.known_agents]]` (`id` plus at least one of `jwt_sub`, `jwt_iss`,
+    `client_id`) seeds the detector through `ShadowAgentDetector::from_config`.
+  - A registration now constrains only the components it names. Exact equality would
+    have made a config entry reproduce every component a transport extracts.
+  - New `[[deputy.delegations]]` (`from`, `to`, `allowed_tools` as globs) seeds the
+    validator through `deputy_config::deputy_from_config`. A configured delegate may call
+    only its allowed tools in every session, and a delegation registered for a session
+    still takes precedence. The configured delegations are stored in the validator's
+    `delegation_rules` map, which was written and never read.
+  - Config validation bounds both lists and refuses: entries with no fingerprint
+    component, duplicate ids or delegates, `from == to`, empty `allowed_tools`,
+    delegations when `max_delegation_depth = 0`, and control or format characters.
+  - The stdio proxy warns at startup when either section is enabled with no entries.
+  - On stdio the fingerprint is self-reported (`_meta`), so this catches only a naive
+    impostor.
+  - HTTP, WebSocket and gRPC did not run either check at this point; see the entry
+    above.
+
+  Tests:
+  - `stdio_shadow_agent_seeded_from_config_*` and `stdio_deputy_seeded_from_config_*` run
+    the real binary under an allow-all policy. Each fails with its seeding removed.
+  - Unit tests cover the matching rule, static delegations (including glob tools and
+    session precedence) and config validation.
+
+  Also:
+  - `examples/phase2-threat-detection.toml` did not load: `max_agents`, `max_schemas` and
+    `scan_sensitive` are not fields. It is fixed, and `example_configs_all_load` now loads
+    every top-level example.
+  - The example's `shadow_agent_check`, `schema_poisoning_check` and `circuit_breaker`
+    policy conditions are no-ops in the engine, which warns at load. The example now says
+    so.
+  - Five more config fields that nothing reads are marked as such, and the cookbook's
+    description of shadow-agent detection is corrected.
+- **Sampling detection now runs on HTTP, WebSocket and gRPC.** `[sampling_detection]`
+  covers the model allowlist, prompt length, per-session rate and sensitive content. It
+  ran on stdio only: the HTTP proxy never built a `SamplingDetector`.
+  - All three transports now run it on `sampling/createMessage` after the sampling policy
+    allows the request, with stdio's model and prompt extraction and its audit event
+    (`sampling_detector_blocked`).
+  - The tests let the policy allow every model and the detector only one, so a different
+    model can only be blocked by the detector. Per transport, a disallowed model is denied
+    and never reaches the upstream.
+  - Controls: an allowed model passes, and without a detector the same request is
+    forwarded.
+  - Each test is shown failing with its call removed.
+- **Correction: shadow-agent detection and confused-deputy validation enforce nothing.**
+  The `ff1681a` entry below says both have "enforcement on stdio only", and
+  `BOUNDARY_INVENTORY.md` §7 marked stdio `Y`. That was wrong.
+  - Both checks run against a registry: known agent fingerprints, and delegations. The only
+    thing that fills either registry is the server's API (`POST /api/shadow-agents`,
+    `POST /api/deputies`), and the server never checks requests against them.
+  - The stdio relay runs both checks against its own registries, which nothing fills.
+    `detect_shadow` passes any agent it has not seen, and `validate_action_binding` passes a
+    session with no delegation, so neither check can fire.
+  - `shadow_agent.min_trust_level` is validated and never read.
+  - `BOUNDARY_INVENTORY` also listed a `/api/shadow-agents/verify` route that does not
+    exist. `THREAT_MODEL` called both enforced at runtime, and the `fortress` preset row
+    listed shadow agent detection as a protection.
+
+  The rows, README Limitations and Roadmap, threat model and preset row are corrected. The
+  server now logs a `SECURITY:` warning at startup when either section is enabled.
+  Seeding both registries from the policy config, so the checks can fire, is the follow-up.
+- **The circuit breaker now opens for resource reads on HTTP, WebSocket and gRPC.**
+  Their `resources/read` check was keyed by URI, but no outcome was ever recorded under
+  that key, so the breaker could not open for reads. All three now key it as the constant
+  `resources/read`, as stdio did, and record each read's outcome the way `tools/call` is
+  recorded. A constant key also stops a client from growing the breaker's map with
+  arbitrary URIs. Tests on each transport (HTTP JSON, SSE, WebSocket, gRPC) each pair
+  with a no-breaker control, and each is shown failing with its key or tracking reverted.
+- **The server and the HTTP proxy refuse to start on an unreadable audit log.**
+  `initialize_chain()` fails when the log cannot be read or is over the size cap. A
+  tampered chain does not make it fail: that starts a new chain segment and stays
+  detectable. Both binaries logged a warning and served anyway, with the chain head
+  unseeded and the sequence counter at 0, so new entries reused sequence numbers. The
+  stdio proxy and the shield already refused to start; all four now do.
+  `server_refuses_to_start_with_an_unreadable_audit_log` and
+  `http_proxy_refuses_to_start_with_an_unreadable_audit_log` run the real binaries with a
+  directory where the log should be. On the previous code both were still serving 30
+  seconds later.
+- **An approval no longer outlives the policy it was granted under (Ullr T17).** An
+  approval granted under one policy set could be consumed after the policies changed,
+  so a human's yes to "delete this under rules X" still authorized the action under
+  rules Y. Shown end to end: `evaluate_refuses_approval_granted_under_a_different_policy_set`
+  (server tower suite) presents an approval after a reload and got `Allow` with the
+  check disabled.
+
+  New `vellaveto_canonical::policy_set_digest` (SHA-256 over canonical JSON, domain
+  separated). It is threaded explicitly through the approval API:
+  - `PendingApproval.policy_digest` records the digest. `create_with_context` and
+    `ClusterBackend::approval_create_with_context` take it.
+  - `consume_approved` and `ClusterBackend::approval_consume_approved` take the current
+    digest as a required argument. They refuse a mismatch, and an approval with no
+    digest. Approvals pending at upgrade are refused, and must be re-requested.
+  - The digest-less `create` still exists, but what it creates can be resolved, never
+    consumed.
+  - Dedup no longer hands back a pending approval from before a policy change.
+  - The Redis backend checks the digest inside its consume Lua script, and mixes it
+    into its dedup hash.
+  - The server, the HTTP proxy and the stdio relay compute the digest from the policy
+    set they evaluate with, at each create and consume. The server reads its live
+    snapshot, so every reload path is covered without caching.
+
+  Tests:
+  - store unit tests: a policy change, a missing digest, dedup across digests, malformed
+    digests;
+  - a local-backend delegation test;
+  - `test_redis_policy_digest`, run against a live `redis-server`
+    (`VELLAVETO_TEST_REDIS_URL`; skipped without one);
+  - the server end-to-end test.
+
+  Each check was mutation-tested: the store check, the dedup condition, the Lua check
+  and the Redis dedup binding. The check sits beside the Verus-verified consumption
+  kernel, not inside it. Operational costs are in the README Limitations.
+- **Audit checkpoints on every binary, under a key that survives a restart.** Tail
+  truncation of an audit log is detected against signed checkpoints, which record how
+  many entries they covered. Two things undermined that:
+  - `vellaveto-http-proxy`, `vellaveto-proxy` (stdio) and `vellaveto-shield` built their
+    `AuditLogger` with no signing key, so `create_checkpoint()` always failed (the HTTP
+    proxy logged that at debug level) and no checkpoint was ever written for their logs.
+  - The server's fallback key changed on every restart, while verification pins the first
+    checkpoint's key. The chain therefore stopped verifying after any restart unless
+    `VELLAVETO_SIGNING_KEY` was set.
+
+  New `vellaveto_audit::signing_key`, used by all four:
+  - `VELLAVETO_SIGNING_KEY` if set; otherwise a `<log>.signing-key` file beside the audit
+    log, created with `O_EXCL` and mode `0600` and reused afterwards.
+  - An existing key file that is a symlink, not a regular file, accessible to group or
+    others, oversized or unparseable **stops startup**. It is never replaced, since a
+    replaced key would hide the tampering checkpoints exist to show.
+  - A per-process key, with a `SECURITY:` warning, only if the file cannot be created.
+
+  Each binary now checkpoints every `VELLAVETO_CHECKPOINT_INTERVAL` seconds (300 by
+  default) and on shutdown; the stdio proxy and the shield had no shutdown checkpoint.
+  `VELLAVETO_TRUSTED_KEY` parsing moved from the server into the same module.
+
+  Tests:
+  - the key survives a restart, and the earlier checkpoints still verify;
+  - a truncated log is caught;
+  - control: per-process keys break verification across a restart;
+  - the key-file refusals;
+  - `truncating_the_stdio_proxy_audit_log_is_detected` runs the real stdio binary twice and
+    truncates its log. It fails on the previous binary, which wrote no key and no checkpoint.
+
+  `*.signing-key` is gitignored. Docs claiming checkpoints were "disabled by default" are
+  corrected: the server already ran them every 300 s, under a key that changed per
+  process. Not fixed, and recorded in the README Limitations: the Helm chart's server
+  writes its audit log next to the read-only config mount, not to the PVC the chart
+  persists and ships.
+- **The hardened presets now enable the cross-session schema checks.** `fortress.toml`
+  and `sandworm-hardened.toml` (both copies) set `governance.block_tool_drift = true`
+  and `[schema_poisoning] enabled = true`, with a comment on the false-positive a
+  legitimate schema upgrade causes and how to relax it.
+  `hardening_presets_enable_the_governance_denial_gates` now asserts both, and fails on
+  the presets as they were.
+  `schema_poisoning.block_on_major_change` is documented as having no effect: nothing
+  reads it, and `enabled = true` already blocks a major change on every transport.
+  Honouring `false` now would turn existing deployments audit-only, so it stays a
+  parsed no-op.
+- **MCPSEC A13/A14 never reached the evaluator, and Phase 72 shipped no validator.**
+  Checking whether the presets above fixed A14, as the reference result claimed they
+  would, showed they could not. Every A13 and A14 payload lacks a `function` field, so
+  `/api/evaluate` rejects it with 422 before any policy runs. Re-running A14 against
+  `vault` with `schema_poisoning` enabled gave the same four 422s. Following that up:
+  "grammar-validated injection" (`pattern` compiled to DFAs, Phase 72) was listed in
+  the README as a closed limitation, but Phase 72 added the eight benchmark vectors
+  and no code. The output-schema validator checks `type`, `required`, `properties` and
+  `additionalProperties` only; nothing enforces `pattern` or length constraints. The
+  closed-limitations list, the MCPSEC failure explanation, the v7.0 reference note,
+  the OSTIF scope and CLAUDE.md are corrected. Both gaps are now in Limitations and
+  the Roadmap. No benchmark payload was changed: that would change what the published
+  score measures, and is its own piece of work.
+- **`vellaveto-http-proxy` never built its config-gated detectors; four of the six
+  still have no enforcement there.** Its `main.rs` set the circuit breaker, schema
+  lineage, shadow agent, deputy, step-up auth and sampling detector fields of
+  `ProxyState` to `None` unconditionally, under a comment saying `vellaveto-server`
+  initialised them; the server does not embed this proxy, so on HTTP, WebSocket, gRPC and
+  SSE none of them ran whatever the config said. Fixed for the two with enforcement code:
+  - *Schema poisoning and tool drift* worked on stdio only, and the parity matrix had no
+    row for either. Every `tools/list` reply on the four transports now goes through one
+    `observe_tool_schemas` hook (shared `SchemaLineageTracker`), which flags the tool on a
+    major change, or on any change with `governance.block_tool_drift`, and audits
+    `schema_poisoning_detected` / `tool_drift_blocked`; the next `tools/call` is refused.
+    This catches a schema swapped *between* sessions, which rug-pull detection cannot: the
+    new session's first `tools/list` is its baseline.
+  - *The circuit breaker* was checked before forwarding but no outcome was ever recorded,
+    so it could not open. HTTP (JSON, SSE and the smart-fallback path), WebSocket and gRPC
+    now record a JSON-RPC `error` reply, a transport failure or a non-success status as a
+    failure, as stdio does.
+  - *Shadow agent, deputy and sampling detection* have enforcement on stdio only, and the
+    `[step_up_auth]` tracker only in the server's `/api/auth-level` routes. The proxy no
+    longer pretends otherwise: it leaves them unbuilt and logs a `SECURITY:` warning at
+    startup when config enables one. Recorded in the README Limitations.
+
+  Tests on each transport, each shown failing with its enforcement or recording line
+  removed and each with a control that passes the same traffic without the detector:
+  `{http,websocket,test_grpc}_schema_poisoning_across_sessions_blocks_the_tool`,
+  `http_tool_drift_blocks_only_with_block_tool_drift`,
+  `{http,websocket,test_grpc}_circuit_breaker_opens_after_upstream_failures` and its SSE
+  variant.
+- **Cleared three npm advisories published against unchanged code**, which turned
+  `Dependency Audit (npm)` and `supply-chain-scan` red on this branch without any npm
+  change in it. `react-router` 8.4.0 -> 8.5.3 in `admin-console` (GHSA-2rq8-3rm6-2w8f,
+  SSR denial of service; GHSA-qhgm-jj2j-75wj, prototype pollution; both high, and a
+  production dependency there, so the supply-chain scan blocked on it) and `cross-spawn`
+  7.0.6 -> 7.1.2 in `admin-console` and `sdk/typescript` (GHSA-ghv9-86vm-4v8m, critical,
+  command injection on Windows batch files; dev-only in both, reported by the scan and
+  blocked by `npm audit --audit-level=high`). Lockfile-only: both fixes sit inside the
+  existing `package.json` ranges. Checked rather than assumed: `admin-console`
+  typechecks, passes its vitest suite and builds; the TypeScript SDK passes its suite;
+  `npm audit` reports zero findings in both.
+
+- **Cross-transport fallback could execute one tool call twice.** With
+  `transport.cross_transport_fallback` enabled (opt-in, off by default), the HTTP proxy
+  re-sent a request to the next transport whenever an attempt failed -- including a
+  response timeout after the request was fully sent, a body cut off mid-read, and an HTTP
+  5xx. In each case the upstream may already have acted. Against an upstream that acts
+  and answers late, or acts and returns 500, an allowed `tools/call` executed twice while
+  the caller saw a failure; an approval is consumed once, so an approved irreversible
+  action ran twice on one approval. The chain now falls back only when the attempt
+  provably sent nothing (connection refused, DNS/TLS failure, WebSocket connect failure,
+  stdio spawn failure). Any later failure ends the call with an unknown outcome, audited as
+  `cross_transport_outcome_unknown` and answered with "Upstream outcome unknown; the call
+  was not retried". A 5xx still trips the circuit breaker. The legacy single-transport
+  `forward_with_fallback` had the same loop -- and also re-sent after an oversized response
+  -- but its only caller passes zero retries; it now retries only on connection failure
+  too. Found by comparing Vellaveto against Ullr-AI, whose G7 guarantees at most one
+  execution per approval.
+
+- **The HTTP proxy did not audit allowed tool calls or resource reads.** An allowed
+  `tools/call` or `resources/read` over HTTP wrote no audit entry; only denials and
+  special events did. The stdio relay (FIND-R52-009), WebSocket and gRPC already recorded
+  allowed calls, and `docs/BOUNDARY_INVENTORY.md` marked HTTP as audited. Both are now
+  recorded before forwarding, with the approval id when one was presented, and fail closed
+  under `audit.strict_mode` like the deny paths. Found by the new execution/decision
+  cross-check (see Added), not by inspection.
+
+- **No Python framework integration had ever received a policy decision from a real
+  server.** The server's `EvaluationContext` is `deny_unknown_fields` and keeps only
+  `agent_id` from a client. The Python SDK's `EvaluationContext.to_dict()` always emitted
+  `session_id: null` and `metadata: {}`, so every request carrying any context -- even a bare
+  `EvaluationContext()` -- was rejected with `422 Unprocessable Entity`. All nine
+  integrations (LangChain, LangGraph, CrewAI, Google ADK, OpenAI Agents, Composio, Claude
+  Agent, Strands, Microsoft Agents) build one on every call. Reproduced against a running
+  server binary: with defaults, integrations either denied every tool call ("Policy
+  evaluation unavailable") or surfaced the raw 422, so the actual policies -- including the
+  default credential-file block -- never ran. With the documented `fail_closed=False`
+  option, Composio **allowed a read of `~/.ssh/id_rsa`**, because the 422 was taken as
+  "evaluation unavailable, proceed".
+
+  Go, TypeScript and Java had the same defect when a caller set `session_id`, `metadata`
+  or a non-empty `call_chain` (Java also sent an empty `metadata` map, which `NON_NULL` does
+  not omit), and the TypeScript Claude Agent integration added `metadata` unconditionally,
+  so it too was refused on every call. All four SDKs now send only `agent_id` and
+  `tenant_id`; the other three fields stay on the types for compatibility, are not sent,
+  and warn once when a caller sets them. Integrations warn only for what the caller
+  supplied, never for their own bookkeeping, and in Python that is enforced by treating the
+  warning as an error under test. Strands and Microsoft Agents keep `session_id` unwarned,
+  because it still feeds the Bedrock guardrail config and the tracing span respectively.
+
+  The SDK suites stayed green throughout because they mock HTTP and their fixtures
+  asserted the refused shape: twenty Python tests, plus one each in Go, TypeScript and Java,
+  checked that these fields were sent. They now assert the opposite, and new golden and
+  route-level tests in `vellaveto-types` and `vellaveto-server` pin the contract from the
+  server side.
+
+- **All four SDKs resolved an ambiguous verdict object to `Allow`.** For
+  `{"Allow": {}, "Deny": {...}}`, Go iterated a map (random order), TypeScript tested
+  `"Allow"` first, and Java took the first JSON field -- so a hostile or compromised server
+  could get an `Allow` past the enforcement point. An externally tagged enum carries exactly
+  one key, so all four now require exactly one recognised key and fail closed otherwise.
+
+- **The Python SDK raised `AttributeError` on every `Deny` and `RequireApproval`.** The
+  server serializes `Verdict` as an externally tagged enum (`{"Deny": {"reason": ...}}`),
+  and the client called `.lower()` on it. That is not a `VellavetoException`, so callers
+  catching one never saw it, and the nested `reason` -- the only place the server puts it --
+  was dropped. TypeScript, Go and Java already parsed the object form.
+
+- **`curve25519-dalek` 5.0.0 -> 5.1.0 for RUSTSEC-2026-0620** (AVX-512 backend scalar
+  multiplication). Only the AVX-512 backend is affected and nothing here opts into it, so
+  the Ed25519 signing it reaches was not producing wrong results; the bump keeps the gate
+  green because the dependency is patched rather than because the bug was argued
+  unreachable.
 
 - **Audit redaction was silently replacing UUID identifiers with `[REDACTED]`.** The
   credit-card pattern is `\b(?:\d[ -]*?){13,19}\b` — 13 to 19 digits with spaces or hyphens
@@ -868,6 +1287,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warnings`, per tree, checking real exit codes rather than a pipeline's last stage).
 
 ### Documentation
+
+- **Six stale or wrong entries in the README's Limitations, found by checking each against
+  the tree.** The section is the list of claims a reviewer weighs first, so an entry that
+  undersells is as misleading as one that oversells:
+  - *"Traffic padding is not wired"* (also in CLAUDE.md and two README tables): it is
+    wired and negotiated per client (`X-Vellaveto-Padding: v1`); what is missing is a
+    client that negotiates it.
+  - *"Warrant canary is verification only; issuance not shipped"*: the `vellaveto-canary`
+    CLI creates and signs canaries. What is missing is a published one.
+  - *"PII detection is seven US-centric patterns, with no file paths"*: there are nine,
+    including IPv6 and file paths, which the Shield replaces outbound and the audit log
+    deliberately keeps. `docs/SECURITY_MODEL.md` made the same claims and also said the
+    audit log and the Shield use an identical set; they do not, by design, and it now
+    says which differs and why.
+  - *"Neither hardening preset enables the four gates"*: both do. The still-true part is
+    narrower -- no preset sets `block_tool_drift` or enables `schema_poisoning`.
+  - *"The one thing tied across the SDK boundary is `Verdict`"*: `EvaluationContext` is
+    pinned too, and the live-server contract job runs all four SDKs.
+  - *"The two older entries in `.cargo/audit.toml` are suppressed on the same grounds"*:
+    only one is. `RUSTSEC-2024-0388` (`derivative`) is an unmaintained notice, which that
+    file's own rules exclude from its vulnerability-only list; since no `cargo audit`
+    invocation fails on unmaintained crates, the ignore did nothing but hide it from the
+    report. It is removed, and `derivative` is now listed beside `chrono` as reported, not
+    blocked -- `cargo audit` still exits 0, checked before and after. The same file's
+    comment also still quoted the `cargo tree` output the README had already corrected,
+    and said nothing guards the SQLite suppression, which a CI step now does; both fixed.
 
 - **The README now has a findable `Limitations` section.** It had none. The only
   limitations-titled heading was "Former Limitations (Now Resolved)", opening "All four

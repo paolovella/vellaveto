@@ -124,6 +124,25 @@ pub fn semantic_lineage_hash(node: &SemanticLineageNode) -> Result<String, Canon
     Ok(sha256_hex(&preimage))
 }
 
+/// Domain-separation prefix for [`policy_set_digest`].
+const POLICY_SET_DIGEST_DOMAIN: &[u8] = b"vellaveto-policy-set-v1\n";
+
+/// Digest of a loaded policy set (SHA-256 hex over canonical JSON).
+///
+/// Approvals record the digest of the policies they were requested under, and
+/// consumption refuses one whose digest differs from the policies in force, so
+/// an approval granted under one policy cannot authorize an action after the
+/// policy changes. The list is hashed in the order given: callers pass the set
+/// they evaluate with, and a reordering counts as a change.
+pub fn policy_set_digest(
+    policies: &[vellaveto_types::Policy],
+) -> Result<String, CanonicalizationError> {
+    let normalized = canonicalize_value(&serde_json::to_value(policies)?);
+    let mut preimage = POLICY_SET_DIGEST_DOMAIN.to_vec();
+    preimage.extend_from_slice(&serde_json::to_vec(&normalized)?);
+    Ok(sha256_hex(&preimage))
+}
+
 fn sorted_strings(values: &[String]) -> Vec<String> {
     let mut sorted = values.to_vec();
     sorted.sort();
@@ -261,6 +280,28 @@ impl CanonicalPolicies {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_policy_set_digest_is_stable_and_changes_with_the_policies() {
+        let base = vec![
+            CanonicalPolicies::deny_all(),
+            CanonicalPolicies::allow_all(),
+        ];
+        let a = policy_set_digest(&base).expect("digest");
+        assert_eq!(a, policy_set_digest(&base.clone()).expect("digest"));
+        assert_eq!(a.len(), 64);
+
+        let mut changed = base.clone();
+        changed[1].priority = changed[1].priority.saturating_add(1);
+        assert_ne!(a, policy_set_digest(&changed).expect("digest"));
+
+        assert_ne!(a, policy_set_digest(&base[..1]).expect("digest"));
+        assert_ne!(
+            policy_set_digest(&[]).expect("empty"),
+            hex::encode(Sha256::digest(b"[]")),
+            "the digest must be domain-separated"
+        );
+    }
+
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;

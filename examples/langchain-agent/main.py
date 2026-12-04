@@ -114,9 +114,9 @@ def run_agent_demo():
     print("Vellaveto + LangChain Agent Demo")
     print("=" * 70)
 
-    # Create a session context for stateful policy evaluation
+    # Identify the calling agent. The server's evaluate API is stateless:
+    # only agent_id (and tenant_id) are sent.
     ctx = EvaluationContext(
-        session_id="demo-session-001",
         agent_id="langchain-file-agent",
     )
 
@@ -252,7 +252,7 @@ def show_callback_handler_usage():
     vellaveto = VellavetoClient(url="http://localhost:3000")
     handler = VellavetoCallbackHandler(
         client=vellaveto,
-        session_id="prod-session-001",
+        agent_id="prod-agent",
         raise_on_deny=True,  # Raises PolicyDenied on blocked calls
     )
 

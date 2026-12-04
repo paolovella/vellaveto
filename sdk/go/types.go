@@ -2,6 +2,7 @@
 package vellaveto
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -94,13 +95,24 @@ func (a *Action) Validate() error {
 	return nil
 }
 
-// EvaluationContext provides session and identity context for policy evaluation.
+// EvaluationContext provides identity context for policy evaluation.
+//
+// The server's evaluate and simulate endpoints are stateless. Their
+// EvaluationContext is deny_unknown_fields and keeps only agent_id from a
+// client, so AgentID is the field that affects evaluation; TenantID is sent but
+// the server takes the tenant from its own middleware.
 type EvaluationContext struct {
-	SessionID string                 `json:"session_id,omitempty"`
-	AgentID   string                 `json:"agent_id,omitempty"`
-	TenantID  string                 `json:"tenant_id,omitempty"`
-	CallChain []string               `json:"call_chain,omitempty"`
-	Metadata  map[string]interface{} `json:"metadata,omitempty"`
+	// Deprecated: not sent. The server has no session tracking and its
+	// EvaluationContext refuses a session_id field. Setting this logs a warning.
+	SessionID string `json:"-"`
+	AgentID   string `json:"agent_id,omitempty"`
+	TenantID  string `json:"tenant_id,omitempty"`
+	// Deprecated: not sent. The server's call_chain holds structured entries,
+	// not strings, and it discards any client-supplied chain regardless.
+	CallChain []string `json:"-"`
+	// Deprecated: not sent. The server's EvaluationContext has no metadata field
+	// and refuses one. Setting this logs a warning.
+	Metadata map[string]interface{} `json:"-"`
 }
 
 // EvaluateRequest is the JSON body sent to POST /api/evaluate.
@@ -136,10 +148,68 @@ type HealthResponse struct {
 
 // PolicySummary describes a loaded policy.
 type PolicySummary struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// PolicyType is the policy variant's name: "Allow", "Deny", "Conditional", ...
+	// GET /api/policies serializes the variant as an externally tagged enum, so
+	// a Conditional policy arrives as {"Conditional": {...}}; the simulator's
+	// diff endpoint sends a bare string. Both decode to the name.
 	PolicyType string `json:"policy_type"`
 	Priority   int    `json:"priority"`
+}
+
+// UnmarshalJSON accepts policy_type as a bare string or as a single-key
+// externally tagged object. Decoding into a plain string field failed on the
+// first Conditional policy, so ListPolicies returned an error against any
+// server with one -- including the default config.
+func (p *PolicySummary) UnmarshalJSON(data []byte) error {
+	type plain PolicySummary
+	var raw struct {
+		plain
+		PolicyType json.RawMessage `json:"policy_type"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*p = PolicySummary(raw.plain)
+	name, err := variantName(raw.PolicyType)
+	if err != nil {
+		return fmt.Errorf("vellaveto: policy_type: %w", err)
+	}
+	p.PolicyType = name
+	return nil
+}
+
+// variantName returns the variant of a serde externally tagged enum: the string
+// itself, or the single key of an object. Anything else is an error rather than
+// a guess.
+func variantName(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", fmt.Errorf("expected a string or an object, got %s", truncateForError(raw))
+	}
+	if len(obj) != 1 {
+		return "", fmt.Errorf("expected exactly one variant, got %d", len(obj))
+	}
+	for k := range obj {
+		return k, nil
+	}
+	return "", nil
+}
+
+func truncateForError(raw []byte) string {
+	const max = 64
+	if len(raw) > max {
+		return string(raw[:max]) + "..."
+	}
+	return string(raw)
 }
 
 // SimulateRequest is the JSON body sent to POST /api/simulator/evaluate.
@@ -150,24 +220,63 @@ type SimulateRequest struct {
 
 // SimulateResponse is the response from the simulator evaluate endpoint.
 type SimulateResponse struct {
-	Verdict         Verdict                `json:"verdict"`
+	Verdict Verdict `json:"verdict"`
+	// Reason is the Deny or RequireApproval reason carried inside the verdict.
+	Reason          string                 `json:"reason,omitempty"`
 	Trace           map[string]interface{} `json:"trace,omitempty"`
 	PoliciesChecked int                    `json:"policies_checked"`
 	DurationUs      int64                  `json:"duration_us"`
 }
 
+// UnmarshalJSON decodes the server's externally tagged verdict ("Allow",
+// {"Deny": {"reason": ...}}) with the same strict parser Evaluate uses. A
+// plain Verdict field could not hold the object form, so every Deny or
+// RequireApproval failed to decode, and Allow came back as "Allow", which is
+// not equal to VerdictAllow.
+func (r *SimulateResponse) UnmarshalJSON(data []byte) error {
+	type plain SimulateResponse
+	var raw struct {
+		plain
+		Verdict json.RawMessage `json:"verdict"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*r = SimulateResponse(raw.plain)
+	r.Verdict, r.Reason = parseVerdictField(raw.Verdict)
+	return nil
+}
+
 // BatchRequest is the JSON body sent to POST /api/simulator/batch.
 type BatchRequest struct {
-	Actions      []Action               `json:"actions"`
-	PolicyConfig map[string]interface{} `json:"policy_config,omitempty"`
+	Actions []Action `json:"actions"`
+	// PolicyConfig is optional TOML policy text; empty uses the server's policies.
+	PolicyConfig string `json:"policy_config,omitempty"`
 }
 
 // BatchResult is a single result within a batch evaluation.
 type BatchResult struct {
-	ActionIndex int                    `json:"action_index"`
-	Verdict     Verdict                `json:"verdict"`
-	Trace       map[string]interface{} `json:"trace,omitempty"`
-	Error       string                 `json:"error,omitempty"`
+	ActionIndex int     `json:"action_index"`
+	Verdict     Verdict `json:"verdict"`
+	// Reason is the Deny or RequireApproval reason carried inside the verdict.
+	Reason string                 `json:"reason,omitempty"`
+	Trace  map[string]interface{} `json:"trace,omitempty"`
+	Error  string                 `json:"error,omitempty"`
+}
+
+// UnmarshalJSON decodes the externally tagged verdict; see SimulateResponse.
+func (r *BatchResult) UnmarshalJSON(data []byte) error {
+	type plain BatchResult
+	var raw struct {
+		plain
+		Verdict json.RawMessage `json:"verdict"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*r = BatchResult(raw.plain)
+	r.Verdict, r.Reason = parseVerdictField(raw.Verdict)
+	return nil
 }
 
 // BatchSummary provides aggregate statistics for a batch evaluation.
@@ -187,8 +296,8 @@ type BatchResponse struct {
 
 // ValidateRequest is the JSON body sent to POST /api/simulator/validate.
 type ValidateRequest struct {
-	Config map[string]interface{} `json:"config"`
-	Strict bool                   `json:"strict,omitempty"`
+	Config string `json:"config"` // TOML policy text
+	Strict bool   `json:"strict,omitempty"`
 }
 
 // ValidationFinding describes a single validation issue.
@@ -220,8 +329,8 @@ type ValidateResponse struct {
 
 // DiffRequest is the JSON body sent to POST /api/simulator/diff.
 type DiffRequest struct {
-	Before map[string]interface{} `json:"before"`
-	After  map[string]interface{} `json:"after"`
+	Before string `json:"before"` // TOML policy text
+	After  string `json:"after"`  // TOML policy text
 }
 
 // PolicyDiff describes changes to a single policy between two configs.

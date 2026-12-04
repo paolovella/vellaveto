@@ -1,6 +1,6 @@
 # MCP Policy Engine Refinement Map
 
-Scope: [`formal/tla/MCPPolicyEngine.tla`](/home/paolo/.vella-workspace/sentinel/formal/tla/MCPPolicyEngine.tla) to the traced Rust evaluator in [`vellaveto-engine/src/traced.rs`](/home/paolo/.vella-workspace/sentinel/vellaveto-engine/src/traced.rs) and [`vellaveto-engine/src/lib.rs`](/home/paolo/.vella-workspace/sentinel/vellaveto-engine/src/lib.rs).
+Scope: [`formal/tla/MCPPolicyEngine.tla`](../../formal/tla/MCPPolicyEngine.tla) to the traced Rust evaluator in [`vellaveto-engine/src/traced.rs`](../../vellaveto-engine/src/traced.rs) and [`vellaveto-engine/src/lib.rs`](../../vellaveto-engine/src/lib.rs).
 
 This artifact does not claim a full machine-checked forward simulation. It makes the missing refinement boundary explicit:
 - an abstraction function from concrete Rust evaluation artifacts to TLA state
@@ -105,7 +105,7 @@ The refinement claim is split into explicit obligations.
 
 ## Executable Witnesses
 
-Executable witnesses live in [`vellaveto-engine/tests/refinement_trace.rs`](/home/paolo/.vella-workspace/sentinel/vellaveto-engine/tests/refinement_trace.rs).
+Executable witnesses live in [`vellaveto-engine/tests/refinement_trace.rs`](../../vellaveto-engine/tests/refinement_trace.rs).
 
 Covered obligations:
 - `R-MCP-INIT-SORT`

@@ -357,6 +357,23 @@ impl RedisBackend {
 
     /// Compute a dedup key from action + reason + requested_by + session_id.
     /// Mirrors the logic in vellaveto-approval to ensure compatibility.
+    /// Mix the policy digest into a dedup hash, so a request made after a policy
+    /// change does not get back an approval from before it (which could never be
+    /// consumed). Unbound approvals keep the plain hash.
+    fn bind_dedup_hash(hash: String, policy_digest: Option<&str>) -> String {
+        use sha2::{Digest, Sha256};
+        match policy_digest {
+            Some(digest) => {
+                let mut h = Sha256::new();
+                h.update(hash.as_bytes());
+                h.update(b"\npolicy:");
+                h.update(digest.as_bytes());
+                h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+            }
+            None => hash,
+        }
+    }
+
     fn compute_dedup_hash_with_context(
         action: &Action,
         reason: &str,
@@ -487,6 +504,15 @@ if bound_session and bound_session ~= cjson.null then
     end
 end
 
+-- Only under the policies the approval was requested under; an approval with
+-- no recorded policy digest is never consumable.
+local bound_policy = approval['policy_digest']
+local current_policy = ARGV[5]
+if not bound_policy or bound_policy == cjson.null or current_policy == ''
+    or bound_policy ~= current_policy then
+    return 0
+end
+
 approval['status'] = 'Consumed'
 approval['consumed_at'] = ARGV[3]
 redis.call('SET', approval_key, cjson.encode(approval))
@@ -504,7 +530,11 @@ impl ClusterBackend for RedisBackend {
         session_id: Option<String>,
         action_fingerprint: Option<String>,
         containment_context: Option<ApprovalContainmentContext>,
+        policy_digest: Option<String>,
     ) -> Result<String, ClusterError> {
+        if let Some(ref digest) = policy_digest {
+            vellaveto_approval::validate_policy_digest(digest).map_err(ClusterError::Validation)?;
+        }
         // SECURITY (FIND-R111-001): Validate reason length — mirrors vellaveto-approval
         // store-level check. Without this, an attacker can store arbitrarily large strings
         // in Redis, causing OOM across all cluster nodes.
@@ -600,13 +630,16 @@ impl ClusterBackend for RedisBackend {
             .map(|context| context.normalized())
             .filter(|context| context.is_meaningful());
 
-        let dedup_hash = Self::compute_dedup_hash_with_context(
-            &action,
-            &reason,
-            requested_by.as_deref(),
-            session_id.as_deref(),
-            containment_context.as_ref(),
-        )?;
+        let dedup_hash = Self::bind_dedup_hash(
+            Self::compute_dedup_hash_with_context(
+                &action,
+                &reason,
+                requested_by.as_deref(),
+                session_id.as_deref(),
+                containment_context.as_ref(),
+            )?,
+            policy_digest.as_deref(),
+        );
         let id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now();
         // SECURITY (R246-CLUST-1): Use try_from for defense-in-depth. The
@@ -631,6 +664,7 @@ impl ClusterBackend for RedisBackend {
             session_id,
             action_fingerprint,
             containment_context,
+            policy_digest,
         };
 
         let approval_json = serde_json::to_string(&approval)
@@ -835,6 +869,7 @@ impl ClusterBackend for RedisBackend {
         id: &str,
         session_id: Option<&str>,
         action_fingerprint: Option<&str>,
+        current_policy_digest: &str,
     ) -> Result<bool, ClusterError> {
         validate_approval_id_for_redis(id)?;
 
@@ -846,6 +881,7 @@ impl ClusterBackend for RedisBackend {
             .arg(session_id.unwrap_or_default())
             .arg(consumed_at)
             .arg(3600)
+            .arg(current_policy_digest)
             .invoke_async(&mut conn)
             .await
             .map_err(|e| {
@@ -870,6 +906,10 @@ impl ClusterBackend for RedisBackend {
                             approval.session_id.as_deref(),
                             approval.containment_context.as_ref(),
                         ) {
+                            let dedup_hash = Self::bind_dedup_hash(
+                                dedup_hash,
+                                approval.policy_digest.as_deref(),
+                            );
                             let _: Result<(), _> = conn.del(self.dedup_key(&dedup_hash)).await;
                         }
                     }
@@ -1209,6 +1249,8 @@ impl RedisBackend {
                 approval.session_id.as_deref(),
                 approval.containment_context.as_ref(),
             ) {
+                let dedup_hash =
+                    Self::bind_dedup_hash(dedup_hash, approval.policy_digest.as_deref());
                 let _: () = conn.del(self.dedup_key(&dedup_hash)).await.map_err(|e| {
                     ClusterError::Connection(format!("Redis DEL dedup failed: {}", e))
                 })?;

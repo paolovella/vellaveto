@@ -67,16 +67,19 @@ class TestVellavetoAgentGuard:
             guard.evaluate_call("t", f"fn_{i}", {})
         assert len(guard._get_chain()) == 20
 
-    def test_context_includes_agent_name(self):
+    def test_context_includes_agent_name(self, wire_safe):
         client = _mock_client()
-        guard = VellavetoAgentGuard(
-            client,
-            session_id="s",
-            metadata={"run": "1"},
-        )
+        with pytest.warns(FutureWarning, match="session_id, metadata"):
+            guard = VellavetoAgentGuard(
+                client,
+                session_id="s",
+                metadata={"run": "1"},
+            )
         guard.evaluate_call("tool", "fn", {}, agent_name="assistant")
         ctx = client.evaluate.call_args.kwargs.get("context")
-        assert ctx.metadata.get("openai_agent") == "assistant"
+        # session_id and metadata were refused by the server; the context must
+        # now carry only server-accepted fields.
+        wire_safe(ctx)
 
     def test_path_extraction(self):
         client = _mock_client()
@@ -153,7 +156,7 @@ class TestWrapFunction:
         args = client.evaluate.call_args
         assert args.kwargs.get("tool") == "custom_tool"
 
-    def test_agent_name_in_context(self):
+    def test_agent_name_in_context(self, wire_safe):
         client = _mock_client()
         guard = VellavetoAgentGuard(client)
 
@@ -163,7 +166,9 @@ class TestWrapFunction:
         wrapped = guard.wrap_function(helper, agent_name="researcher")
         wrapped()
         ctx = client.evaluate.call_args.kwargs.get("context")
-        assert ctx.metadata.get("openai_agent") == "researcher"
+        # The integration used to put this in metadata, which the server
+        # refuses. The context must now carry only server-accepted fields.
+        wire_safe(ctx)
 
 
 class TestWrapTools:
@@ -185,7 +190,7 @@ class TestWrapTools:
         assert wrapped[1]() == "b"
         assert client.evaluate.call_count == 2
 
-    def test_wraps_with_agent_name(self):
+    def test_wraps_with_agent_name(self, wire_safe):
         client = _mock_client()
         guard = VellavetoAgentGuard(client)
 
@@ -195,4 +200,6 @@ class TestWrapTools:
         wrapped = guard.wrap_tools([tool_a], agent_name="bot")
         wrapped[0]()
         ctx = client.evaluate.call_args.kwargs.get("context")
-        assert ctx.metadata.get("openai_agent") == "bot"
+        # The integration used to put this in metadata, which the server
+        # refuses. The context must now carry only server-accepted fields.
+        wire_safe(ctx)

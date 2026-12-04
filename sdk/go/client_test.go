@@ -252,8 +252,8 @@ func TestListPolicies(t *testing.T) {
 
 func TestReloadPolicies(t *testing.T) {
 	srv := testServer(t, "POST", "/api/policies/reload", 200, map[string]interface{}{
-		"count":  3,
-		"status": "ok",
+		"reloaded": 3,
+		"status":   "ok",
 	})
 	defer srv.Close()
 
@@ -305,7 +305,7 @@ func TestBatchEvaluate(t *testing.T) {
 	resp, err := c.BatchEvaluate(context.Background(), []Action{
 		{Tool: "read_file"},
 		{Tool: "exec"},
-	}, nil)
+	}, "")
 	if err != nil {
 		t.Fatalf("BatchEvaluate() error: %v", err)
 	}
@@ -326,7 +326,7 @@ func TestValidateConfig(t *testing.T) {
 	defer srv.Close()
 
 	c := mustNewClient(t, srv.URL)
-	resp, err := c.ValidateConfig(context.Background(), map[string]interface{}{"policies": []string{}}, false)
+	resp, err := c.ValidateConfig(context.Background(), "[[policies]]\nname = \"p\"\n", false)
 	if err != nil {
 		t.Fatalf("ValidateConfig() error: %v", err)
 	}
@@ -345,7 +345,7 @@ func TestDiffConfigs(t *testing.T) {
 	defer srv.Close()
 
 	c := mustNewClient(t, srv.URL)
-	resp, err := c.DiffConfigs(context.Background(), map[string]interface{}{}, map[string]interface{}{})
+	resp, err := c.DiffConfigs(context.Background(), "", "")
 	if err != nil {
 		t.Fatalf("DiffConfigs() error: %v", err)
 	}
@@ -522,8 +522,12 @@ func TestTrailingSlashRemoved(t *testing.T) {
 func TestEvaluateWithContext(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The server uses #[serde(flatten)] so fields are at root level, not nested.
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var req EvaluateRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.Unmarshal(rawBody, &req); err != nil {
 			t.Fatal(err)
 		}
 		if req.Tool != "read" {
@@ -532,8 +536,21 @@ func TestEvaluateWithContext(t *testing.T) {
 		if req.Context == nil {
 			t.Fatal("context should not be nil")
 		}
-		if req.Context.SessionID != "sess-1" {
-			t.Errorf("SessionID = %q, want %q", req.Context.SessionID, "sess-1")
+		// This used to assert SessionID == "sess-1" -- decoding the request back
+		// into this SDK's own type, so it checked the client agreed with itself.
+		// The server's EvaluationContext refuses session_id outright (422).
+		//
+		// Checked on the raw bytes, not on req.Context: SessionID is json:"-",
+		// so decoding into the SDK type could never populate it and an
+		// assertion there would pass even if session_id were sent.
+		var wire struct {
+			Context map[string]json.RawMessage `json:"context"`
+		}
+		if err := json.Unmarshal(rawBody, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if _, sent := wire.Context["session_id"]; sent {
+			t.Errorf("session_id reached the wire; the server refuses it: %s", rawBody)
 		}
 		if req.Context.AgentID != "agent-1" {
 			t.Errorf("AgentID = %q, want %q", req.Context.AgentID, "agent-1")
@@ -1724,9 +1741,9 @@ func TestProjectSchema(t *testing.T) {
 
 func TestReloadPolicies_WithMessage(t *testing.T) {
 	srv := testServer(t, "POST", "/api/policies/reload", 200, map[string]interface{}{
-		"count":   5,
-		"status":  "reloaded",
-		"message": "5 policies loaded from config",
+		"reloaded": 5,
+		"status":   "reloaded",
+		"message":  "5 policies loaded from config",
 	})
 	defer srv.Close()
 
@@ -2045,7 +2062,7 @@ func TestSimulate_RejectsOversizedTool(t *testing.T) {
 
 func TestBatchEvaluate_RejectsEmptyTool(t *testing.T) {
 	c := mustNewClient(t, "http://localhost:1")
-	_, err := c.BatchEvaluate(context.Background(), []Action{{Tool: "valid"}, {}}, nil)
+	_, err := c.BatchEvaluate(context.Background(), []Action{{Tool: "valid"}, {}}, "")
 	if err == nil {
 		t.Fatal("BatchEvaluate() should reject action with empty Tool")
 	}
@@ -2060,7 +2077,7 @@ func TestBatchEvaluate_RejectsTooManyTargetPaths(t *testing.T) {
 	for i := range paths {
 		paths[i] = "/path"
 	}
-	_, err := c.BatchEvaluate(context.Background(), []Action{{Tool: "fs", TargetPaths: paths}}, nil)
+	_, err := c.BatchEvaluate(context.Background(), []Action{{Tool: "fs", TargetPaths: paths}}, "")
 	if err == nil {
 		t.Fatal("BatchEvaluate() should reject >100 TargetPaths")
 	}
@@ -2449,7 +2466,7 @@ func TestBatchEvaluate_RejectsOversizedParameters(t *testing.T) {
 	bigVal := strings.Repeat("x", 600000)
 	params := map[string]interface{}{"data": bigVal}
 	actions := []Action{{Tool: "test", Parameters: params}}
-	_, err := c.BatchEvaluate(context.Background(), actions, nil)
+	_, err := c.BatchEvaluate(context.Background(), actions, "")
 	if err == nil {
 		t.Fatal("BatchEvaluate() should reject action with parameters exceeding 512KB")
 	}

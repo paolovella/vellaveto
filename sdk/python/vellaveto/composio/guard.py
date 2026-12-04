@@ -24,7 +24,7 @@ from vellaveto.composio.modifiers import (
 )
 from vellaveto.composio.scanner import ResponseScanner
 from vellaveto.composio.extractor import normalize_slug_to_tool_function, extract_targets
-from vellaveto.types import EvaluationContext, Verdict
+from vellaveto.types import EvaluationContext, Verdict, warn_unsent_context_fields
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +38,7 @@ class ComposioGuard:
         from vellaveto.composio import ComposioGuard
 
         client = VellavetoClient(url="http://localhost:3000", api_key="key")
-        guard = ComposioGuard(client, session_id="sess-1", agent_id="my-agent")
+        guard = ComposioGuard(client, agent_id="my-agent")
 
         composio = Composio(api_key="...")
         tools = composio.tools.get(
@@ -60,7 +60,7 @@ class ComposioGuard:
 
     Args:
         client: Vellaveto API client.
-        session_id: Session ID for stateful evaluation.
+        session_id: Deprecated. Not sent: the server is stateless and refuses it.
         agent_id: Agent ID for agent-specific policies.
         tenant_id: Tenant ID for multi-tenant deployments.
         fail_closed: Treat API/network errors as denials (default *True*).
@@ -82,6 +82,7 @@ class ComposioGuard:
     ):
         self._client = client
         self._session_id = session_id
+        warn_unsent_context_fields(session_id=session_id)
         self._agent_id = agent_id
         self._tenant_id = tenant_id
         self._fail_closed = fail_closed
@@ -107,9 +108,11 @@ class ComposioGuard:
         Returns:
             Callable with signature ``(tool, toolkit, params) -> params``.
         """
+        # session_id is deliberately not forwarded. The caller was already warned
+        # once, when they passed it to ComposioGuard; forwarding it here warned a
+        # second time and blamed this SDK line instead of their own.
         return create_before_execute_modifier(
             client=self._client,
-            session_id=self._session_id,
             agent_id=self._agent_id,
             tenant_id=self._tenant_id,
             call_chain_tracker=self._tracker,
@@ -186,10 +189,8 @@ class ComposioGuard:
         target_paths, target_domains = extract_targets(slug, frozen_arguments)
 
         context = EvaluationContext(
-            session_id=self._session_id,
             agent_id=self._agent_id,
             tenant_id=self._tenant_id,
-            call_chain=self._tracker.copy(),
         )
 
         eval_params = frozen_arguments

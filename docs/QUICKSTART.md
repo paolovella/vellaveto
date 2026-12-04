@@ -251,7 +251,7 @@ from vellaveto.langchain import VellavetoCallbackHandler
 vellaveto = VellavetoClient(url="http://localhost:3000")
 handler = VellavetoCallbackHandler(
     client=vellaveto,
-    session_id="langchain-session-1",
+    agent_id="langchain-agent",
     raise_on_deny=True,
 )
 

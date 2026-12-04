@@ -127,6 +127,9 @@ services:
   vellaveto:
     image: ghcr.io/paolovella/vellaveto:latest
     container_name: vellaveto
+    # The root filesystem and the config are read-only, so put the server's
+    # state (audit log, its checkpoint key, approvals) on the data volume.
+    command: ["serve", "--config", "/etc/vellaveto/config.toml", "--bind", "0.0.0.0", "--data-dir", "/var/lib/vellaveto"]
     ports:
       - "3000:3000"
     volumes:
@@ -491,7 +494,9 @@ User=vellaveto
 Group=vellaveto
 ExecStart=/usr/local/bin/vellaveto serve \
     --config /etc/vellaveto/config.toml \
-    --bind 0.0.0.0:3000
+    --bind 0.0.0.0 \
+    --port 3000 \
+    --data-dir /var/lib/vellaveto
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5

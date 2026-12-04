@@ -60,12 +60,22 @@ being rejected at write time. Entries with `sequence == 0` are accepted
 unconditionally for backward compatibility and skip the sequence check.
 Tracked as DOC-CRED-3 in [the audit log](AUDIT_LOG.md).
 
-**Checkpoints are opt-in.** They are disabled by default
-([Defaults](DEFAULTS.md)), and if `VELLAVETO_SIGNING_KEY` is unset a fresh key is
-generated per process — which makes checkpoints unverifiable across restarts.
-For the guarantee to mean anything, three things must be configured: enable
-checkpoints, set `VELLAVETO_SIGNING_KEY` to a persistent value, and pin
-`VELLAVETO_TRUSTED_KEY` on the verifying side.
+**Checkpoints are on by default; the trust anchor is not.** The server, both
+proxies and the shield write a signed checkpoint every
+`VELLAVETO_CHECKPOINT_INTERVAL` seconds (300 by default; 0 disables) and on
+shutdown. The key is `VELLAVETO_SIGNING_KEY` if set, or else a `<log>.signing-key`
+file created `0600` beside the audit log on first start and reused afterwards.
+A key file that is a symlink, is readable by group or others, or does not parse
+stops startup rather than being replaced. Only if the file cannot be created
+(a read-only directory) does a per-process key get used, with a warning.
+Because the key file lives beside the log, pin `VELLAVETO_TRUSTED_KEY` on the
+verifying side: without it, verification shows the chain is consistent under
+*its own* first key, not that the key is yours.
+
+Before this, only the server had a key, and its default key changed every
+restart, so the chain stopped verifying. The proxies and the shield had no key,
+so no checkpoint was ever written for their logs and tail truncation of those
+logs was undetectable.
 
 **Rotation:** Logs rotate at 100 MB by default. Each rotated file gets a timestamped name and a manifest entry for chain continuity verification.
 
@@ -89,18 +99,24 @@ Vellaveto applies multi-layer redaction before writing audit logs:
 
 **Sensitive value prefixes** (always redacted): `sk-` (OpenAI/Anthropic), `AKIA` (AWS), `ghp_`/`gho_`/`ghs_` (GitHub), `xoxb-`/`xoxp-` (Slack), `Bearer`/`Basic` (auth headers), `sk_live_` (Stripe), `AIza` (Google), `SG.` (SendGrid), `npm_`, `pypi-`
 
-**PII patterns** (extensible): the built-in set is exactly seven — email
-addresses, US SSNs, US phone numbers, credit card numbers (Luhn-validated),
-IPv4 addresses, JWTs, and AWS key IDs.
+**PII patterns** (extensible): the built-in set is nine — email addresses, US
+SSNs, US phone numbers, credit card numbers (Luhn-validated), IPv4 and IPv6
+addresses, JWTs, AWS key IDs, and filesystem paths (POSIX absolute, `~/`, and
+Windows `C:\`; at least two segments, so a bare `/tmp` or "and/or" does not
+match). Defined in `vellaveto-audit/src/pii.rs`.
 
 These defaults are **US-centric and deliberately narrow**. Not covered: IBANs,
-NHS numbers, EU/UK national IDs, passport numbers, non-US phone formats, IPv6
-addresses, **filesystem paths**, and **personal names**. Add site-specific
-patterns as `CustomPiiPattern` entries; each is checked by
-`validate_regex_safety()` for ReDoS-prone constructs before being compiled.
+NHS numbers, EU/UK national IDs, passport numbers, non-US phone formats, and
+**personal names**. Add site-specific patterns as `CustomPiiPattern` entries;
+each is checked by `validate_regex_safety()` for ReDoS-prone constructs before
+being compiled.
 
-The same pattern set backs the Consumer Shield's `QuerySanitizer`, so the
-Shield's sanitization coverage is identical to the list above.
+**The audit log and the Consumer Shield use different subsets.** Audit
+redaction uses eight of the nine: it never redacts file paths, because in an
+audit log the path *is* the record (`file.read "[REDACTED]"` documents nothing,
+and OWASP MCP09 depends on parameters being logged). The Shield's
+`QuerySanitizer` uses all nine, because a path leaving the machine —
+`/Users/jane/medical/...` — names a person and their business.
 
 Redaction level is configurable: `Off`, `KeysOnly`, `KeysAndPatterns` (default), `High`.
 

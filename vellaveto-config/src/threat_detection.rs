@@ -417,12 +417,58 @@ pub struct DeputyConfig {
 
     /// When true, delegation must be explicitly registered.
     /// When false, delegation is inferred from call context. Default: false.
+    ///
+    /// Not read by any binary yet: accepted and validated only.
     #[serde(default)]
     pub require_explicit_delegation: bool,
 
     /// Tool patterns that cannot be delegated (glob patterns).
+    ///
+    /// Not read by any binary yet: accepted and validated only.
     #[serde(default)]
     pub non_delegatable_tools: Vec<String>,
+
+    /// Delegations declared in config. Each makes `to` a delegate of `from`
+    /// that may call only `allowed_tools`, in every session. Delegations
+    /// registered at runtime for a session take precedence. Without these
+    /// (or a runtime registration) the deputy check has nothing to enforce.
+    #[serde(default)]
+    pub delegations: Vec<StaticDelegationConfig>,
+}
+
+/// A delegation declared in `[[deputy.delegations]]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StaticDelegationConfig {
+    /// The delegating principal.
+    pub from: String,
+    /// The delegate principal; requests it makes are checked.
+    pub to: String,
+    /// Tools the delegate may call (exact names, case-insensitive). Non-empty.
+    pub allowed_tools: Vec<String>,
+}
+
+/// Maximum `[[deputy.delegations]]` entries.
+pub const MAX_STATIC_DELEGATIONS: usize = 1_000;
+/// Maximum `allowed_tools` per configured delegation.
+pub const MAX_STATIC_DELEGATION_TOOLS: usize = 256;
+/// Maximum length of a principal or tool name in detector config.
+pub const MAX_DETECTOR_IDENTITY_LEN: usize = 256;
+
+fn validate_detector_identity(field: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if value.len() > MAX_DETECTOR_IDENTITY_LEN {
+        return Err(format!(
+            "{field} exceeds max length ({} > {MAX_DETECTOR_IDENTITY_LEN})",
+            value.len()
+        ));
+    }
+    if vellaveto_types::has_dangerous_chars(value) {
+        return Err(format!("{field} contains control or format characters"));
+    }
+    Ok(())
 }
 
 /// Maximum length for a non-delegatable tool pattern.
@@ -461,6 +507,53 @@ impl DeputyConfig {
                 ));
             }
         }
+        if !self.delegations.is_empty() && self.max_delegation_depth == 0 {
+            return Err(
+                "deputy.delegations is set but max_delegation_depth = 0 allows no delegation"
+                    .to_string(),
+            );
+        }
+        if self.delegations.len() > MAX_STATIC_DELEGATIONS {
+            return Err(format!(
+                "deputy.delegations has {} entries, max is {MAX_STATIC_DELEGATIONS}",
+                self.delegations.len()
+            ));
+        }
+        let mut delegates = std::collections::HashSet::new();
+        for (i, d) in self.delegations.iter().enumerate() {
+            validate_detector_identity(&format!("deputy.delegations[{i}].from"), &d.from)?;
+            validate_detector_identity(&format!("deputy.delegations[{i}].to"), &d.to)?;
+            let from = vellaveto_types::unicode::normalize_identity(&d.from);
+            let to = vellaveto_types::unicode::normalize_identity(&d.to);
+            if from == to {
+                return Err(format!(
+                    "deputy.delegations[{i}]: from and to must be different principals"
+                ));
+            }
+            if !delegates.insert(to) {
+                return Err(format!(
+                    "deputy.delegations[{i}]: principal '{}' is already a delegate",
+                    d.to
+                ));
+            }
+            if d.allowed_tools.is_empty() {
+                return Err(format!(
+                    "deputy.delegations[{i}].allowed_tools must not be empty"
+                ));
+            }
+            if d.allowed_tools.len() > MAX_STATIC_DELEGATION_TOOLS {
+                return Err(format!(
+                    "deputy.delegations[{i}].allowed_tools has {} entries, max is {MAX_STATIC_DELEGATION_TOOLS}",
+                    d.allowed_tools.len()
+                ));
+            }
+            for (j, tool) in d.allowed_tools.iter().enumerate() {
+                validate_detector_identity(
+                    &format!("deputy.delegations[{i}].allowed_tools[{j}]"),
+                    tool,
+                )?;
+            }
+        }
         Ok(())
     }
 }
@@ -472,6 +565,7 @@ impl Default for DeputyConfig {
             max_delegation_depth: default_max_delegation_depth(),
             require_explicit_delegation: false,
             non_delegatable_tools: Vec::new(),
+            delegations: Vec::new(),
         }
     }
 }
@@ -503,15 +597,18 @@ pub struct ShadowAgentConfig {
     pub enabled: bool,
 
     /// Components to include in fingerprint. Default: ["jwt_sub", "jwt_iss", "client_id"].
+    /// Not read by any binary yet: accepted and validated only.
     /// Valid values: "jwt_sub", "jwt_iss", "client_id", "ip_hash".
     #[serde(default = "default_fingerprint_components")]
     pub fingerprint_components: Vec<String>,
 
     /// Hours of inactivity before trust starts decaying. Default: 168 (1 week).
+    /// Not read by any binary yet: accepted and validated only.
     #[serde(default = "default_trust_decay_hours")]
     pub trust_decay_hours: u64,
 
     /// Minimum trust level required (0-4). Default: 1 (Low).
+    /// Not read by any binary yet: accepted and validated only.
     /// 0=Unknown, 1=Low, 2=Medium, 3=High, 4=Verified
     #[serde(default = "default_min_trust_level")]
     pub min_trust_level: u8,
@@ -519,7 +616,35 @@ pub struct ShadowAgentConfig {
     /// Maximum known agents to track. Default: 10000.
     #[serde(default = "default_max_known_agents")]
     pub max_known_agents: usize,
+
+    /// Agents declared in config, with the fingerprint each must present. A
+    /// request claiming one of these ids whose fingerprint differs on any
+    /// component the entry names is denied as a shadow agent. Without these
+    /// the detector has nothing to compare against and never fires.
+    #[serde(default)]
+    pub known_agents: Vec<KnownAgentConfig>,
 }
+
+/// An agent declared in `[[shadow_agent.known_agents]]`. Name at least one
+/// fingerprint component; components left out are not compared.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct KnownAgentConfig {
+    /// The agent id requests claim (`_meta.agent_id`).
+    pub id: String,
+    /// Expected subject (OAuth `sub` on HTTP, WebSocket and gRPC).
+    #[serde(default)]
+    pub jwt_sub: Option<String>,
+    /// Expected issuer (OAuth `iss`).
+    #[serde(default)]
+    pub jwt_iss: Option<String>,
+    /// Expected client id.
+    #[serde(default)]
+    pub client_id: Option<String>,
+}
+
+/// Maximum `[[shadow_agent.known_agents]]` entries.
+pub const MAX_CONFIG_KNOWN_AGENTS: usize = 1_000;
 
 fn default_fingerprint_components() -> Vec<String> {
     vec![
@@ -579,6 +704,47 @@ impl ShadowAgentConfig {
                 self.max_known_agents
             ));
         }
+        if self.known_agents.len() > MAX_CONFIG_KNOWN_AGENTS {
+            return Err(format!(
+                "shadow_agent.known_agents has {} entries, max is {MAX_CONFIG_KNOWN_AGENTS}",
+                self.known_agents.len()
+            ));
+        }
+        if self.known_agents.len() > self.max_known_agents {
+            return Err(format!(
+                "shadow_agent.known_agents has {} entries but max_known_agents is {}",
+                self.known_agents.len(),
+                self.max_known_agents
+            ));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for (i, a) in self.known_agents.iter().enumerate() {
+            validate_detector_identity(&format!("shadow_agent.known_agents[{i}].id"), &a.id)?;
+            if !ids.insert(a.id.as_str()) {
+                return Err(format!(
+                    "shadow_agent.known_agents[{i}]: id '{}' is declared twice",
+                    a.id
+                ));
+            }
+            let components = [
+                ("jwt_sub", &a.jwt_sub),
+                ("jwt_iss", &a.jwt_iss),
+                ("client_id", &a.client_id),
+            ];
+            if components.iter().all(|(_, v)| v.is_none()) {
+                return Err(format!(
+                    "shadow_agent.known_agents[{i}] must name at least one of jwt_sub, jwt_iss, client_id"
+                ));
+            }
+            for (name, value) in components {
+                if let Some(v) = value {
+                    validate_detector_identity(
+                        &format!("shadow_agent.known_agents[{i}].{name}"),
+                        v,
+                    )?;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -591,6 +757,7 @@ impl Default for ShadowAgentConfig {
             trust_decay_hours: default_trust_decay_hours(),
             min_trust_level: default_min_trust_level(),
             max_known_agents: default_max_known_agents(),
+            known_agents: Vec::new(),
         }
     }
 }
@@ -639,7 +806,12 @@ pub struct SchemaPoisoningConfig {
     #[serde(default = "default_max_tracked_schemas")]
     pub max_tracked_schemas: usize,
 
-    /// When true, block tools with major schema changes. Default: false.
+    /// Has no effect. Nothing reads it: with `enabled = true`, a major schema
+    /// change always flags the tool and later calls to it are denied, on every
+    /// transport. Honouring `false` now would turn existing deployments that
+    /// enabled detection into audit-only, so it is kept only so that existing
+    /// configs still parse. Use `governance.block_tool_drift` to block on any
+    /// change, not only a major one.
     #[serde(default)]
     pub block_on_major_change: bool,
 }
@@ -1567,5 +1739,96 @@ mod tests {
         config.trusted_agents = vec!["agent\x07bell".to_string()];
         let err = config.validate().unwrap_err();
         assert!(err.contains("control or format characters"));
+    }
+
+    // ── Config-seeded detector registries ──
+
+    fn agent(id: &str, sub: Option<&str>) -> KnownAgentConfig {
+        KnownAgentConfig {
+            id: id.to_string(),
+            jwt_sub: sub.map(str::to_string),
+            jwt_iss: None,
+            client_id: None,
+        }
+    }
+
+    #[test]
+    fn test_shadow_agent_known_agents_valid_entries_pass() {
+        let cfg = ShadowAgentConfig {
+            known_agents: vec![agent("billing", Some("sub-1")), agent("ops", Some("sub-2"))],
+            ..ShadowAgentConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_shadow_agent_known_agents_rejects_malformed_entries() {
+        for bad in [
+            vec![agent("billing", None)],
+            vec![agent("", Some("s"))],
+            vec![agent("billing", Some("s")), agent("billing", Some("t"))],
+            vec![agent("bill\u{202e}ing", Some("s"))],
+            vec![agent("billing", Some(""))],
+        ] {
+            let cfg = ShadowAgentConfig {
+                known_agents: bad.clone(),
+                ..ShadowAgentConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_shadow_agent_known_agents_from_toml() {
+        let cfg: ShadowAgentConfig = toml::from_str(
+            r#"
+            enabled = true
+            [[known_agents]]
+            id = "billing"
+            jwt_sub = "svc-billing"
+            jwt_iss = "https://idp.example"
+            "#,
+        )
+        .expect("parse");
+        assert_eq!(cfg.known_agents.len(), 1);
+        assert!(cfg.validate().is_ok());
+    }
+
+    fn delegation(from: &str, to: &str, tools: &[&str]) -> StaticDelegationConfig {
+        StaticDelegationConfig {
+            from: from.to_string(),
+            to: to.to_string(),
+            allowed_tools: tools.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn test_deputy_delegations_valid_entries_pass() {
+        let cfg = DeputyConfig {
+            delegations: vec![delegation("alice", "helper-bot", &["read_file"])],
+            ..DeputyConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_deputy_delegations_rejects_malformed_entries() {
+        for bad in [
+            vec![delegation("alice", "alice", &["read_file"])],
+            vec![delegation("alice", "ALICE", &["read_file"])],
+            vec![delegation("alice", "bot", &[])],
+            vec![delegation("", "bot", &["read_file"])],
+            vec![delegation("alice", "bot", &[""])],
+            vec![
+                delegation("alice", "bot", &["read_file"]),
+                delegation("carol", "bot", &["write_file"]),
+            ],
+        ] {
+            let cfg = DeputyConfig {
+                delegations: bad.clone(),
+                ..DeputyConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "accepted {bad:?}");
+        }
     }
 }

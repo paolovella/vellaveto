@@ -105,8 +105,14 @@ pub struct TransportConfig {
     // =========================================================================
     // Phase 29: Cross-Transport Smart Fallback
     // =========================================================================
-    /// Enable cross-transport fallback (Phase 29). When true, failed transports
-    /// trigger automatic fallback to the next transport in priority order.
+    /// Enable cross-transport fallback (Phase 29). When true, a transport that
+    /// fails *before the request is sent* -- connection refused, DNS or TLS
+    /// failure, a process that cannot be spawned -- falls back to the next
+    /// transport in priority order. A failure after sending (a response
+    /// timeout, a read error, an HTTP 5xx) is not retried on another transport,
+    /// because the upstream may already have executed the call; it fails closed
+    /// with an unknown outcome instead. It used to fall back on every failure,
+    /// which executed such a call once per transport tried.
     /// Default: false (backward compatible — no behavioral change without opt-in).
     #[serde(default)]
     pub cross_transport_fallback: bool,

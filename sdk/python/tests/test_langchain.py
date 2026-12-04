@@ -32,7 +32,6 @@ class TestVellavetoCallbackHandler:
 
         return VellavetoCallbackHandler(
             client=client,
-            session_id="test-session",
             agent_id="test-agent",
             raise_on_deny=True,
         ), client

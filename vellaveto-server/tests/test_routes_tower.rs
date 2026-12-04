@@ -1807,6 +1807,74 @@ async fn evaluate_with_approved_approval_header_allows_same_action() {
     assert_eq!(json["approval_id"], approval_id);
 }
 
+/// An approval only authorizes under the policies it was requested under
+/// (Ullr T17). Same flow as `evaluate_with_approved_approval_header_allows_same_action`,
+/// which is the control, except that the policy set changes between approval and
+/// presentation: the approval must be refused, left unconsumed, and audited.
+#[tokio::test]
+async fn evaluate_refuses_approval_granted_under_a_different_policy_set() {
+    let (state, tmp) = make_approval_state();
+    let approval_id = create_pending_approval(&state).await;
+    approve_pending_approval(&state, &approval_id).await;
+
+    // A policy reload that leaves this action's verdict unchanged
+    // (still RequireApproval) but changes the policy set.
+    let before = state.policy_state.load_full();
+    let mut policies = before.policies.clone();
+    policies.push(Policy {
+        id: "net:fetch".to_string(),
+        name: "Block fetches".to_string(),
+        policy_type: PolicyType::Deny,
+        priority: 5,
+        path_rules: None,
+        network_rules: None,
+    });
+    state
+        .policy_state
+        .store(Arc::new(vellaveto_server::PolicySnapshot {
+            engine: PolicyEngine::new(false),
+            policies,
+            compliance_config: Default::default(),
+        }));
+
+    let body = serde_json::to_string(&sensitive_delete_action("/important")).unwrap();
+    let resp = routes::build_router(state.clone())
+        .oneshot(
+            Request::post("/api/evaluate")
+                .header("content-type", "application/json")
+                .header("x-vellaveto-approval-id", &approval_id)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        json["verdict"].get("Deny").is_some(),
+        "approval from before the policy change was honoured: {json}"
+    );
+
+    let approval = state.get_approval(&approval_id).await.unwrap();
+    assert_eq!(
+        approval.status,
+        ApprovalStatus::Approved,
+        "must not be consumed"
+    );
+
+    state.audit.sync().await.unwrap();
+    let log = std::fs::read_to_string(tmp.path().join("audit.log")).unwrap();
+    assert!(
+        log.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .any(|e| e["verdict"].get("Deny").is_some() && e.to_string().contains(&approval_id)),
+        "the refused approval was not audited"
+    );
+}
+
 #[tokio::test]
 async fn evaluate_with_approved_approval_header_is_single_use() {
     let (state, _tmp) = make_approval_state();
@@ -2162,6 +2230,7 @@ async fn approval_list_pending_includes_containment_context() {
                 execution_is_ephemeral: true,
                 counterfactual_review_required: true,
             }),
+            None,
         )
         .await
         .unwrap();
@@ -5112,4 +5181,135 @@ async fn evaluate_unknown_tool_proceeds_when_audit_fails_without_strict_mode() {
         StatusCode::OK,
         "strict mode is opt-in; the default must still serve the verdict"
     );
+}
+
+// ════════════════════════════════
+// SDK REQUEST CONTRACT: EvaluationContext
+// ════════════════════════════════
+//
+// `EvaluationContext` is `deny_unknown_fields`, and `sanitize_context` keeps only
+// `agent_id` from a client -- the stateless server has no session tracking, so
+// it discards `call_chain`, `tenant_id`, `timestamp` and the rest. The four SDKs
+// nonetheless shipped `session_id`, `metadata` and a string `call_chain` on
+// their context types and put them on the wire. Each of those gets the whole
+// request rejected, not trimmed.
+//
+// The Python SDK always serialized `session_id: null` and `metadata: {}`, so
+// every Python call that passed ANY context was refused. Its suite stayed green
+// because it mocks HTTP: nothing ever handed this server what that SDK sends.
+// These cases do, on both endpoints that take a context.
+//
+// The SDKs now send only `agent_id` and `tenant_id`. The accepted shapes below
+// are what they send after the fix; the rejected ones are what they sent before.
+
+async fn post_with_context(path: &str, context: serde_json::Value) -> StatusCode {
+    let (state, _tmp) = make_state();
+    let app = routes::build_router(state);
+    let action = json!({"tool": "file", "function": "read", "parameters": {"path": "/tmp/test"}});
+    let body = if path == "/api/evaluate" {
+        // The evaluate body flattens the action to the root.
+        let mut b = action;
+        b["context"] = context;
+        b
+    } else {
+        json!({"action": action, "context": context})
+    };
+    app.oneshot(
+        Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_string(&body).unwrap()))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .status()
+}
+
+/// What the SDKs sent before this fix. Every one must be refused.
+fn legacy_sdk_contexts() -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        (
+            "python default EvaluationContext()",
+            json!({"session_id": null, "agent_id": null, "tenant_id": null,
+                   "call_chain": [], "metadata": {}}),
+        ),
+        (
+            "python EvaluationContext(agent_id=...)",
+            json!({"session_id": null, "agent_id": "a", "tenant_id": null,
+                   "call_chain": [], "metadata": {}}),
+        ),
+        (
+            "session_id set",
+            json!({"agent_id": "a", "session_id": "s1"}),
+        ),
+        (
+            "metadata set",
+            json!({"agent_id": "a", "metadata": {"k": "v"}}),
+        ),
+        (
+            "java empty metadata map",
+            json!({"agent_id": "a", "metadata": {}}),
+        ),
+        (
+            "call_chain as strings",
+            json!({"agent_id": "a", "call_chain": ["read_file"]}),
+        ),
+    ]
+}
+
+/// What the SDKs send after the fix.
+fn fixed_sdk_contexts() -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        ("empty context", json!({})),
+        ("agent_id only", json!({"agent_id": "a"})),
+        (
+            "agent_id and tenant_id",
+            json!({"agent_id": "a", "tenant_id": "t"}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn evaluate_rejects_every_legacy_sdk_context_shape() {
+    for (label, ctx) in legacy_sdk_contexts() {
+        let status = post_with_context("/api/evaluate", ctx).await;
+        assert!(
+            status.is_client_error(),
+            "{label}: expected a 4xx refusal, got {status} -- if this now passes, \
+             the server started accepting a field the SDKs were changed to stop sending"
+        );
+    }
+}
+
+#[tokio::test]
+async fn evaluate_accepts_the_context_shape_the_sdks_now_send() {
+    for (label, ctx) in fixed_sdk_contexts() {
+        assert_eq!(
+            post_with_context("/api/evaluate", ctx).await,
+            StatusCode::OK,
+            "{label}: the SDK's request shape must be accepted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn simulator_rejects_every_legacy_sdk_context_shape() {
+    for (label, ctx) in legacy_sdk_contexts() {
+        let status = post_with_context("/api/simulator/evaluate", ctx).await;
+        assert!(
+            status.is_client_error(),
+            "{label}: expected a 4xx refusal from the simulator, got {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn simulator_accepts_the_context_shape_the_sdks_now_send() {
+    for (label, ctx) in fixed_sdk_contexts() {
+        assert_eq!(
+            post_with_context("/api/simulator/evaluate", ctx).await,
+            StatusCode::OK,
+            "{label}: the SDK's request shape must be accepted by the simulator"
+        );
+    }
 }

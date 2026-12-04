@@ -394,7 +394,22 @@ impl McpGrpcService {
                 };
                 match sampling_verdict {
                     vellaveto_mcp::elicitation::SamplingVerdict::Allow => {
-                        self.forward_and_scan(proto_req, &json_req, session_id)
+                        // [sampling_detection], as on stdio. Audited in the helper.
+                        if crate::proxy::helpers::check_sampling_detector(
+                            &self.state,
+                            session_id,
+                            &json_req,
+                            "grpc",
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return make_proto_denial_response(
+                                proto_req,
+                                "sampling/createMessage blocked by policy",
+                            );
+                        }
+                        self.forward_and_scan(proto_req, &json_req, session_id, None)
                             .await
                     }
                     vellaveto_mcp::elicitation::SamplingVerdict::Deny { reason } => {
@@ -478,7 +493,7 @@ impl McpGrpcService {
                 };
                 match elicitation_verdict {
                     vellaveto_mcp::elicitation::ElicitationVerdict::Allow => {
-                        self.forward_and_scan(proto_req, &json_req, session_id)
+                        self.forward_and_scan(proto_req, &json_req, session_id, None)
                             .await
                     }
                     vellaveto_mcp::elicitation::ElicitationVerdict::Deny { reason } => {
@@ -852,7 +867,7 @@ impl McpGrpcService {
                         return deny;
                     }
                 }
-                self.forward_and_scan(proto_req, &json_req, session_id)
+                self.forward_and_scan(proto_req, &json_req, session_id, None)
                     .await
             }
             MessageType::TaskRequest {
@@ -1251,7 +1266,7 @@ impl McpGrpcService {
                         return deny;
                     }
                 }
-                self.forward_and_scan(proto_req, &json_req, session_id)
+                self.forward_and_scan(proto_req, &json_req, session_id, None)
                     .await
             }
         }
@@ -1613,6 +1628,25 @@ impl McpGrpcService {
         }
 
         let mut action = extractor::extract_action(tool_name, arguments);
+
+        // Shadow-agent and deputy checks, as on stdio.
+        if crate::proxy::helpers::check_agent_identity(
+            &self.state,
+            session_id,
+            json_req,
+            tool_name,
+            &action,
+            "grpc",
+        )
+        .await
+        .is_err()
+        {
+            return make_proto_error_response(
+                proto_req,
+                -32001,
+                "Request blocked: security policy violation",
+            );
+        }
         let mut matched_approval_id: Option<String> = None;
         let mut matched_approval_registry: Option<&'static str> = None;
 
@@ -2299,7 +2333,8 @@ impl McpGrpcService {
                 }
 
                 // Forward and scan response
-                self.forward_and_scan(proto_req, json_req, session_id).await
+                self.forward_and_scan(proto_req, json_req, session_id, Some(tool_name))
+                    .await
             }
             Verdict::Deny { reason } => {
                 let acis_envelope = build_acis_envelope_with_security_context(
@@ -2597,11 +2632,33 @@ impl McpGrpcService {
             );
         }
 
+        // Shadow-agent and deputy checks, as on stdio.
+        if crate::proxy::helpers::check_agent_identity(
+            &self.state,
+            session_id,
+            json_req,
+            "resources/read",
+            &action,
+            "grpc",
+        )
+        .await
+        .is_err()
+        {
+            return make_proto_error_response(
+                proto_req,
+                -32001,
+                "Request blocked: security policy violation",
+            );
+        }
+
         // SECURITY (FIND-R115-042): Circuit breaker check for resource reads.
         // Parity with HTTP handler (handlers.rs:1668) — prevent resource reads from
         // hammering a failing upstream server.
         if let Some(ref circuit_breaker) = self.state.circuit_breaker {
-            if let Err(reason) = circuit_breaker.can_proceed(uri) {
+            // Keyed as stdio keys it, so recorded outcomes reach this check.
+            if let Err(reason) =
+                circuit_breaker.can_proceed(crate::proxy::helpers::RESOURCES_READ_BREAKER_KEY)
+            {
                 tracing::warn!(
                     "SECURITY: gRPC circuit breaker open for resource '{}' in session {}: {}",
                     uri,
@@ -2917,7 +2974,13 @@ impl McpGrpcService {
                     }
                 }
 
-                self.forward_and_scan(proto_req, json_req, session_id).await
+                self.forward_and_scan(
+                    proto_req,
+                    json_req,
+                    session_id,
+                    Some(crate::proxy::helpers::RESOURCES_READ_BREAKER_KEY),
+                )
+                .await
             }
             Verdict::Deny { reason } => {
                 let acis_envelope = build_acis_envelope_with_security_context(
@@ -3027,15 +3090,28 @@ impl McpGrpcService {
         proto_req: &JsonRpcRequest,
         json_req: &Value,
         session_id: &str,
+        breaker_tool: Option<&str>,
     ) -> JsonRpcResponse {
         // Forward
         let response_json = match self.upstream.forward_json(json_req).await {
             Ok(resp) => resp,
             Err(e) => {
                 tracing::error!(session_id = %session_id, "Upstream forwarding error: {}", e);
+                if let Some(tool) = breaker_tool {
+                    crate::proxy::helpers::record_circuit_outcome(&self.state, tool, true);
+                }
                 return make_proto_error_response(proto_req, -32603, "Upstream error");
             }
         };
+        // Record the upstream's own outcome, before any of the scans below
+        // replace the reply, as the stdio relay does.
+        if let Some(tool) = breaker_tool {
+            crate::proxy::helpers::record_circuit_outcome(
+                &self.state,
+                tool,
+                response_json.get("error").is_some(),
+            );
+        }
 
         // SECURITY (FIND-R55-GRPC-002): Track whether DLP or injection findings
         // were detected, to skip memory_tracker recording for tainted responses.
@@ -3246,6 +3322,8 @@ impl McpGrpcService {
                 &self.state.sessions,
                 &self.state.audit,
                 &self.state.known_tools,
+                self.state.schema_lineage.as_deref(),
+                self.state.governance.block_tool_drift,
             )
             .await;
 
@@ -3957,7 +4035,8 @@ impl McpGrpcService {
                         return deny;
                     }
                 }
-                self.forward_and_scan(proto_req, json_req, session_id).await
+                self.forward_and_scan(proto_req, json_req, session_id, None)
+                    .await
             }
             Verdict::Deny { reason } => {
                 let acis_envelope = build_acis_envelope_with_security_context(
@@ -4556,7 +4635,8 @@ impl McpGrpcService {
                         return deny;
                     }
                 }
-                self.forward_and_scan(proto_req, json_req, session_id).await
+                self.forward_and_scan(proto_req, json_req, session_id, None)
+                    .await
             }
             Verdict::Deny { reason } => {
                 let acis_envelope = build_acis_envelope_with_security_context(

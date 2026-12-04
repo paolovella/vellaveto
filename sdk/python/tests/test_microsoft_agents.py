@@ -66,28 +66,35 @@ class TestVellavetoAgentMiddleware:
             mw.evaluate_call("t", f"fn_{i}", {})
         assert len(mw._get_chain()) == 20
 
-    def test_context_includes_sdk_marker(self):
+    def test_context_includes_sdk_marker(self, wire_safe):
         client = _mock_client()
+        # session_id is still recorded on the tracing span, so no warning here.
         mw = VellavetoAgentMiddleware(
             client, session_id="s", agent_id="a",
         )
         mw.evaluate_call("tool", "fn", {})
         ctx = client.evaluate.call_args.kwargs.get("context")
-        assert ctx.metadata.get("sdk") == "microsoft_agent_framework"
+        # The integration used to put this in metadata, which the server
+        # refuses. The context must now carry only server-accepted fields.
+        wire_safe(ctx)
 
-    def test_context_includes_agent_name(self):
+    def test_context_includes_agent_name(self, wire_safe):
         client = _mock_client()
         mw = VellavetoAgentMiddleware(client)
         mw.evaluate_call("tool", "fn", {}, agent_name="my-agent")
         ctx = client.evaluate.call_args.kwargs.get("context")
-        assert ctx.metadata.get("ms_agent_name") == "my-agent"
+        # The integration used to put this in metadata, which the server
+        # refuses. The context must now carry only server-accepted fields.
+        wire_safe(ctx)
 
-    def test_context_includes_entra_token_marker(self):
+    def test_context_includes_entra_token_marker(self, wire_safe):
         client = _mock_client()
         mw = VellavetoAgentMiddleware(client, entra_token="token-xxx")
         mw.evaluate_call("tool", "fn", {})
         ctx = client.evaluate.call_args.kwargs.get("context")
-        assert ctx.metadata.get("has_entra_token") == "true"
+        # The integration used to put this in metadata, which the server
+        # refuses. The context must now carry only server-accepted fields.
+        wire_safe(ctx)
 
     def test_path_extraction(self):
         client = _mock_client()

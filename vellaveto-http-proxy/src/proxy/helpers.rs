@@ -2022,6 +2022,29 @@ pub(super) fn protocol_rate_limit_security_context(source: &'static str) -> Runt
     })
 }
 
+/// Circuit-breaker key for `resources/read`, shared by the check and the
+/// outcome record. The same constant key stdio uses: one key, not one per URI,
+/// so a client cannot grow the breaker's map with arbitrary URIs.
+pub(super) const RESOURCES_READ_BREAKER_KEY: &str = "resources/read";
+
+/// Record a forwarded tool call's outcome on the circuit breaker.
+///
+/// The HTTP, WebSocket and gRPC paths checked the breaker (`can_proceed`) but
+/// never recorded an outcome, so a breaker enabled in config never opened on
+/// those transports. This mirrors the stdio relay: an upstream reply carrying a
+/// JSON-RPC `error`, or no usable reply at all (transport failure, non-success
+/// status), counts as a failure; any other reply counts as a success. It is
+/// keyed by tool name, as the `tools/call` check is.
+pub(super) fn record_circuit_outcome(state: &ProxyState, tool: &str, upstream_failed: bool) {
+    if let Some(ref cb) = state.circuit_breaker {
+        if upstream_failed {
+            cb.record_failure(tool);
+        } else {
+            cb.record_success(tool);
+        }
+    }
+}
+
 pub(super) fn circuit_breaker_security_context(action: &Action) -> RuntimeSecurityContext {
     guard_security_context(
         action,
@@ -2083,6 +2106,215 @@ pub(super) fn abac_deny_security_context(action: &Action) -> RuntimeSecurityCont
             extra_risk: 5,
         },
     )
+}
+
+/// Shadow-agent and deputy checks for a tool call, as the stdio relay runs them.
+///
+/// - Shadow agent: when the request claims an agent id (`_meta.agent_id`), its
+///   fingerprint is compared with the one configured for that id. `jwt_sub` is
+///   the authenticated OAuth subject when there is one; the other components,
+///   and `jwt_sub` without OAuth, come from `_meta` exactly as on stdio, so a
+///   `[[shadow_agent.known_agents]]` entry means the same on every transport.
+/// - Deputy: the principal is the authenticated agent identity, else the OAuth
+///   subject, else the claimed id. A configured delegate may call only its
+///   allowed tools.
+///
+/// `Ok(())` when neither detector is configured or both pass. On a denial,
+/// audits stdio's event (`shadow_agent_detected` / `deputy_validation_failed`)
+/// and returns the reason; the caller denies whether or not the audit write
+/// succeeded.
+pub(super) async fn check_agent_identity(
+    state: &ProxyState,
+    session_id: &str,
+    msg: &Value,
+    tool: &str,
+    action: &Action,
+    transport: &str,
+) -> Result<(), String> {
+    if state.shadow_agent.is_none() && state.deputy.is_none() {
+        return Ok(());
+    }
+    let (oauth_subject, identity_subject) = state
+        .sessions
+        .get(session_id)
+        .map(|s| {
+            (
+                s.oauth_subject.clone(),
+                s.agent_identity.as_ref().and_then(|i| i.subject.clone()),
+            )
+        })
+        .unwrap_or((None, None));
+    let claimed = vellaveto_mcp::agent_meta::claimed_agent_id(msg);
+
+    if let (Some(detector), Some(claimed_id)) = (state.shadow_agent.as_ref(), claimed.as_deref()) {
+        let mut fingerprint = vellaveto_mcp::agent_meta::fingerprint_from_meta(msg);
+        if let Some(ref sub) = oauth_subject {
+            fingerprint.jwt_sub = Some(sub.clone());
+        }
+        if fingerprint.is_populated() {
+            if let Err(alert) = detector.detect_shadow(claimed_id, &fingerprint) {
+                let reason = format!(
+                    "Shadow agent detected: claimed identity '{claimed_id}' does not match fingerprint"
+                );
+                tracing::warn!("SECURITY: {} (session {})", reason, session_id);
+                audit_agent_identity_denial(
+                    state,
+                    action,
+                    &reason,
+                    DecisionOrigin::InjectionScanner,
+                    transport,
+                    session_id,
+                    json!({
+                        "source": "http_proxy",
+                        "transport": transport,
+                        "event": "shadow_agent_detected",
+                        "session": session_id,
+                        "claimed_id": claimed_id,
+                        "expected_summary": alert.expected_fingerprint.summary(),
+                        "actual_summary": alert.actual_fingerprint.summary(),
+                        "severity": format!("{:?}", alert.severity),
+                    }),
+                )
+                .await;
+                return Err(reason);
+            }
+        }
+    }
+
+    if let Some(deputy) = state.deputy.as_ref() {
+        let principal = identity_subject.or(oauth_subject).or(claimed);
+        if let Some(principal) = principal.as_deref() {
+            if let Err(err) = deputy.validate_action_binding(session_id, tool, principal) {
+                let reason = err.to_string();
+                tracing::warn!(
+                    "SECURITY: Deputy validation failed for '{}' -> '{}': {}",
+                    principal,
+                    tool,
+                    reason
+                );
+                audit_agent_identity_denial(
+                    state,
+                    action,
+                    &reason,
+                    DecisionOrigin::CapabilityEnforcement,
+                    transport,
+                    session_id,
+                    json!({
+                        "source": "http_proxy",
+                        "transport": transport,
+                        "event": "deputy_validation_failed",
+                        "session": session_id,
+                        "principal": principal,
+                        "tool": tool,
+                    }),
+                )
+                .await;
+                return Err(reason);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn audit_agent_identity_denial(
+    state: &ProxyState,
+    action: &Action,
+    reason: &str,
+    origin: DecisionOrigin,
+    transport: &str,
+    session_id: &str,
+    metadata: Value,
+) {
+    let verdict = Verdict::Deny {
+        reason: reason.to_string(),
+    };
+    let envelope = vellaveto_mcp::mediation::build_secondary_acis_envelope(
+        action,
+        &verdict,
+        origin,
+        transport,
+        Some(session_id),
+    );
+    if let Err(e) = state
+        .audit
+        .log_entry_with_acis(action, &verdict, metadata, envelope)
+        .await
+    {
+        tracing::warn!("Failed to audit agent identity denial: {}", e);
+    }
+}
+
+/// Run the sampling detector (`[sampling_detection]`) on a `sampling/createMessage`
+/// the sampling policy has already allowed, as the stdio relay does: model
+/// allowlist, prompt length, per-session rate and sensitive-content checks.
+///
+/// `Ok(())` when no detector is configured or it allows the request. On a block,
+/// audits `sampling_detector_blocked` and returns the reason; the caller denies
+/// whether or not that audit write succeeded.
+pub(super) async fn check_sampling_detector(
+    state: &ProxyState,
+    session_id: &str,
+    msg: &Value,
+    transport: &str,
+) -> Result<(), String> {
+    let Some(ref detector) = state.sampling_detector else {
+        return Ok(());
+    };
+    // Same extraction as the stdio relay (relay.rs, sampling detector check).
+    let model = msg
+        .pointer("/params/modelPreferences/hints")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.pointer("/name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let prompt = msg
+        .pointer("/params/messages")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.last())
+        .and_then(|v| v.pointer("/content/text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let Err(denied) = detector.check_request(session_id, model, prompt) else {
+        return Ok(());
+    };
+    let reason = format!("Sampling blocked: {denied}");
+    tracing::warn!("SECURITY: {} (session {})", reason, session_id);
+    let action = Action::new(
+        "vellaveto",
+        "sampling_detector_blocked",
+        json!({"reason": &reason}),
+    );
+    let verdict = Verdict::Deny {
+        reason: reason.clone(),
+    };
+    let security_context = sampling_interception_security_context(&action);
+    let envelope = build_secondary_acis_envelope_with_security_context(
+        &action,
+        &verdict,
+        DecisionOrigin::RateLimiter,
+        transport,
+        Some(session_id),
+        Some(&security_context),
+    );
+    if let Err(e) = state
+        .audit
+        .log_entry_with_acis(
+            &action,
+            &verdict,
+            json!({
+                "source": "http_proxy",
+                "transport": transport,
+                "event": "sampling_detector_blocked",
+                "session": session_id,
+            }),
+            envelope,
+        )
+        .await
+    {
+        tracing::warn!("Failed to audit sampling detector block: {}", e);
+    }
+    Err(reason)
 }
 
 pub(super) fn sampling_interception_security_context(action: &Action) -> RuntimeSecurityContext {
@@ -2386,11 +2618,14 @@ pub(super) async fn consume_presented_approval(
             return Err(());
         }
     }
+    // Refused unless requested under the policies this proxy enforces.
+    let current_policy_digest = current_policy_digest(state).ok_or(())?;
     match store
         .consume_approved(
             approval_id,
             Some(session_scope_binding.as_str()),
             Some(action_fingerprint.as_str()),
+            &current_policy_digest,
         )
         .await
     {
@@ -2410,6 +2645,19 @@ pub(super) async fn consume_presented_approval(
                 "Presented approval consume failed"
             );
             Err(())
+        }
+    }
+}
+
+/// Digest of the policies this proxy enforces, which approvals are bound to.
+/// `None` only if it cannot be computed: an approval created then has no digest
+/// and can never be consumed (fail-closed).
+pub(super) fn current_policy_digest(state: &ProxyState) -> Option<String> {
+    match vellaveto_canonical::policy_set_digest(&state.policies) {
+        Ok(digest) => Some(digest),
+        Err(e) => {
+            tracing::error!("Failed to compute policy digest (fail-closed): {}", e);
+            None
         }
     }
 }
@@ -2446,6 +2694,7 @@ pub(super) async fn create_pending_approval_with_context(
             session_scope_binding,
             Some(fingerprint_action(action)),
             containment_context,
+            current_policy_digest(state),
         )
         .await
     {
@@ -2599,6 +2848,8 @@ pub(super) async fn extract_annotations_from_response(
     sessions: &SessionStore,
     audit: &AuditLogger,
     known_tools: &std::collections::HashSet<String>,
+    schema_lineage: Option<&vellaveto_mcp::schema_poisoning::SchemaLineageTracker>,
+    block_tool_drift: bool,
 ) {
     let param_header_bindings = extract_mcp_param_header_bindings_from_response(response);
 
@@ -2659,6 +2910,130 @@ pub(super) async fn extract_annotations_from_response(
 
     // Audit any detected events
     vellaveto_mcp::rug_pull::audit_rug_pull_events(&result, audit, "http_proxy").await;
+
+    if let Some(tracker) = schema_lineage {
+        observe_tool_schemas(
+            response,
+            session_id,
+            sessions,
+            audit,
+            tracker,
+            block_tool_drift,
+        )
+        .await;
+    }
+}
+
+/// Schema poisoning (OWASP ASI05) and tool drift on the HTTP, WebSocket and
+/// gRPC transports, mirroring the stdio relay's `tools/list` handling.
+///
+/// A major schema change flags the tool; with `governance.block_tool_drift`, any
+/// change does. A flagged tool is then refused at `tools/call` by the same
+/// session-plus-global flagged-tools check rug-pull detection uses, so the
+/// block survives session eviction.
+///
+/// Until this existed, the HTTP proxy binary never constructed a
+/// `SchemaLineageTracker` and nothing on these transports observed schemas,
+/// so `[schema_poisoning]` and `block_tool_drift` worked on stdio only.
+pub(super) async fn observe_tool_schemas(
+    response: &Value,
+    session_id: &str,
+    sessions: &SessionStore,
+    audit: &AuditLogger,
+    tracker: &vellaveto_mcp::schema_poisoning::SchemaLineageTracker,
+    block_tool_drift: bool,
+) {
+    use vellaveto_mcp::schema_poisoning::ObservationResult;
+
+    let Some(tools) = response
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(|t| t.as_array())
+    else {
+        return;
+    };
+    for tool in tools {
+        let Some(name) = tool.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let schema = tool.get("inputSchema").cloned().unwrap_or(json!({}));
+        let (event, flag_reason, verdict, details) = match tracker.observe_schema(name, &schema) {
+            ObservationResult::MajorChange { similarity, alert } => {
+                tracing::warn!(
+                    "SECURITY: Schema poisoning detected for tool '{}': similarity={:.2}",
+                    vellaveto_types::sanitize_for_log(name, 256),
+                    similarity
+                );
+                (
+                    "schema_poisoning_detected",
+                    "schema_poisoning",
+                    Verdict::Deny {
+                        reason: format!(
+                            "Schema poisoning detected: tool '{name}' schema changed (similarity={similarity:.2})"
+                        ),
+                    },
+                    json!({"tool": name, "similarity": similarity, "alert": format!("{alert:?}")}),
+                )
+            }
+            ObservationResult::MinorChange { similarity } if block_tool_drift => {
+                tracing::warn!(
+                    "SECURITY: Tool drift blocked for '{}': schema changed (similarity={:.2})",
+                    vellaveto_types::sanitize_for_log(name, 256),
+                    similarity
+                );
+                (
+                    "tool_drift_blocked",
+                    "tool_drift",
+                    Verdict::Deny {
+                        reason: format!(
+                            "Tool '{name}' schema drifted (similarity={similarity:.2})"
+                        ),
+                    },
+                    json!({"tool": name, "similarity": similarity}),
+                )
+            }
+            _ => continue,
+        };
+
+        if let Some(mut s) = sessions.get_mut(session_id) {
+            s.insert_flagged_tool(name.to_string());
+        }
+        sessions.flag_tool_globally(name.to_string());
+
+        let action = Action::new("vellaveto", event, details);
+        let safe_tool_name = vellaveto_types::sanitize_for_log(name, 256);
+        let security_context = tool_discovery_integrity_security_context(
+            &safe_tool_name,
+            ContextChannel::ToolOutput,
+            event,
+            true,
+        );
+        let envelope = build_secondary_acis_envelope_with_security_context(
+            &action,
+            &verdict,
+            DecisionOrigin::CapabilityEnforcement,
+            "http",
+            Some(session_id),
+            Some(&security_context),
+        );
+        if let Err(e) = audit
+            .log_entry_with_acis(
+                &action,
+                &verdict,
+                json!({
+                    "source": "http_proxy",
+                    "event": event,
+                    "tool": name,
+                    "flag_reason": flag_reason,
+                    "session": session_id,
+                }),
+                envelope,
+            )
+            .await
+        {
+            tracing::warn!("Failed to audit {}: {}", event, e);
+        }
+    }
 }
 
 /// Verify a tools/list response against the session's pinned manifest.

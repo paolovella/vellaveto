@@ -59,11 +59,14 @@ See [ACIS Contract](ACIS_CONTRACT.md) for the full envelope specification.
   an operator holding the signing key can assign any non-decreasing sequence.
   Monotonicity is checked at verification time only, never at append time.
   See [Signing and timestamps](SECURITY_MODEL.md#where-signing-time-comes-from).
-- **Limitation:** Checkpoints are disabled by default and, without a persistent
-  `VELLAVETO_SIGNING_KEY`, are signed with a per-process ephemeral key that
-  makes them unverifiable after a restart. Verifiers must pin the expected
-  public key (`VELLAVETO_TRUSTED_KEY`); an unpinned signature proves nothing
-  about who produced it.
+- **Limitation:** Checkpoints run by default on every binary (every
+  `VELLAVETO_CHECKPOINT_INTERVAL` seconds, 300 by default, and on shutdown), signed
+  with `VELLAVETO_SIGNING_KEY` or else a `0600` key file beside the audit log
+  (`vellaveto_audit::signing_key`). If that directory is not writable, the key is
+  per-process and the chain does not verify across a restart. The key file sits
+  beside the log, so verifiers must pin the expected public key
+  (`VELLAVETO_TRUSTED_KEY`); an unpinned signature proves only that the chain is
+  self-consistent, not who produced it.
 
 ### G4. Priority-Ordered Evaluation
 

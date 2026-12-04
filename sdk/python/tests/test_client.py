@@ -156,16 +156,16 @@ class TestVellavetoClientEvaluate:
             agent_id="agent-1",
             call_chain=["tool_a"],
         )
-        result = client.evaluate(tool="http", function="fetch", context=ctx)
+        with pytest.warns(FutureWarning):
+            result = client.evaluate(tool="http", function="fetch", context=ctx)
         assert result.verdict == Verdict.ALLOW
 
-        # Verify context was sent in flattened request body
+        # Only agent_id reaches the wire. This used to assert session_id and a
+        # list-of-strings call_chain were sent -- both refused by the server.
         request = httpx_mock.get_request()
         body = json.loads(request.content)
         assert body["tool"] == "http"
-        assert body["context"]["session_id"] == "sess-1"
-        assert body["context"]["agent_id"] == "agent-1"
-        assert body["context"]["call_chain"] == ["tool_a"]
+        assert body["context"] == {"agent_id": "agent-1"}
         client.close()
 
     def test_evaluate_with_trace(self, httpx_mock):

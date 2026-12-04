@@ -247,13 +247,35 @@ async fn main() -> Result<()> {
     } else {
         std::path::Path::new("./proxy-audit.log").to_path_buf()
     };
-    let audit = Arc::new(AuditLogger::new(audit_path.clone()));
+    // Checkpoint signing key (VELLAVETO_SIGNING_KEY, else a persistent 0600 key
+    // file beside the audit log). Without one this binary could not write a
+    // checkpoint, so truncation of its log was undetectable.
+    let audit = Arc::new(
+        vellaveto_audit::configure_checkpoint_signing(
+            AuditLogger::new(audit_path.clone()),
+            &audit_path,
+        )
+        .map_err(|e| anyhow::anyhow!("audit checkpoint key: {e}"))?,
+    );
+    let checkpoint_audit = audit.clone();
 
     // SECURITY (R230-PROXY-1): Fail-closed — refuse to start with broken audit chain.
     audit.initialize_chain().await.context(
         "Failed to initialize audit chain — refusing to start with potentially tampered audit log",
     )?;
     tracing::info!("Audit log: {}", audit_path.display());
+
+    let checkpoint_interval = vellaveto_audit::checkpoint_interval_from_env();
+    if checkpoint_interval > 0 {
+        vellaveto_audit::spawn_periodic_checkpoints(
+            checkpoint_audit.clone(),
+            std::time::Duration::from_secs(checkpoint_interval),
+        );
+    } else {
+        tracing::warn!(
+            "SECURITY: VELLAVETO_CHECKPOINT_INTERVAL is 0 — periodic audit checkpoints disabled"
+        );
+    }
 
     // Verify child binary integrity before spawn (supply chain protection)
     let (child_cmd, child_args) = cli
@@ -502,13 +524,21 @@ async fn main() -> Result<()> {
     }
 
     // SECURITY (GAP-R60-017): Wire deputy validator for confused deputy prevention (ASI02).
+    // Seeded from [[deputy.delegations]]: nothing else in this process registers
+    // a delegation, so without them the check has nothing to enforce.
     if policy_config.deputy.enabled {
-        let deputy = vellaveto_engine::deputy::DeputyValidator::new(
-            policy_config.deputy.max_delegation_depth,
-        );
+        let deputy = vellaveto_mcp::deputy_config::deputy_from_config(&policy_config.deputy);
+        let declared = policy_config.deputy.delegations.len();
+        if declared == 0 {
+            tracing::warn!(
+                "SECURITY: [deputy] is enabled with no [[deputy.delegations]]; nothing registers a \
+                 delegation in this process, so the check cannot deny anything"
+            );
+        }
         tracing::info!(
-            "Deputy validator: ENABLED (max depth: {})",
-            policy_config.deputy.max_delegation_depth
+            "Deputy validator: ENABLED (max depth: {}, {} configured delegations)",
+            policy_config.deputy.max_delegation_depth,
+            declared
         );
         bridge = bridge.with_deputy(Arc::new(deputy));
     }
@@ -525,13 +555,23 @@ async fn main() -> Result<()> {
     }
 
     // SECURITY (GAP-R60-017): Wire shadow agent detector for rogue agent detection (ASI10).
+    // Seeded from [[shadow_agent.known_agents]]: an unregistered identity is never
+    // a shadow, and nothing else in this process registers one.
     if policy_config.shadow_agent.enabled {
-        let detector = vellaveto_mcp::shadow_agent::ShadowAgentDetector::new(
-            policy_config.shadow_agent.max_known_agents,
+        let detector = vellaveto_mcp::shadow_agent::ShadowAgentDetector::from_config(
+            &policy_config.shadow_agent,
         );
+        let declared = policy_config.shadow_agent.known_agents.len();
+        if declared == 0 {
+            tracing::warn!(
+                "SECURITY: [shadow_agent] is enabled with no [[shadow_agent.known_agents]]; \
+                 nothing registers an agent in this process, so the check cannot deny anything"
+            );
+        }
         tracing::info!(
-            "Shadow agent detector: ENABLED (max known: {})",
-            policy_config.shadow_agent.max_known_agents
+            "Shadow agent detector: ENABLED (max known: {}, {} configured agents)",
+            policy_config.shadow_agent.max_known_agents,
+            declared
         );
         bridge = bridge.with_shadow_agent(Arc::new(detector));
     }
@@ -824,6 +864,20 @@ async fn main() -> Result<()> {
     // Clean up child process — kill and then reap to prevent zombies
     let _ = child.kill().await;
     let _ = child.wait().await;
+
+    // Final checkpoint, so entries since the last periodic one are covered too.
+    // One process serves one session here, so this is usually the only one.
+    if let Err(e) = checkpoint_audit.sync().await {
+        tracing::error!("Failed to flush audit log on shutdown: {}", e);
+    }
+    match checkpoint_audit.create_checkpoint().await {
+        Ok(cp) => tracing::info!(
+            "Shutdown checkpoint created: {} ({} entries)",
+            cp.id,
+            cp.entry_count
+        ),
+        Err(e) => tracing::warn!("Failed to create shutdown audit checkpoint: {}", e),
+    }
 
     match proxy_result {
         Ok(()) => {

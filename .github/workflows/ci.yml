@@ -111,6 +111,7 @@ jobs:
             scripts/check-openapi-routes.sh \
             scripts/check-python-package.sh \
             scripts/check-claim-anchors.sh \
+            scripts/check-sdk-live-contract.sh \
             scripts/generate-evidence-manifest.sh \
             scripts/report-formal-tooling.sh \
             scripts/run-dependency-monitor.sh \
@@ -132,6 +133,13 @@ jobs:
 
       - name: Check Docker secure defaults
         run: bash scripts/check-docker-defaults.sh
+
+      # sdk-live-contract.yml is the only job that runs the SDKs against a real
+      # server; this fails if its triggers narrow or it could pass by skipping.
+      # It runs here because a change that narrows that workflow's paths can
+      # also stop that workflow from running on the change itself.
+      - name: Check SDK live-contract gate wiring
+        run: bash scripts/check-sdk-live-contract.sh
 
       - name: Check duplicate crate baseline
         run: bash scripts/check-cargo-duplicates.sh
@@ -171,11 +179,11 @@ jobs:
       # checked: this grep stays quiet on today's tree and fires on a tree built
       # with the feature on.
       #
-      # It matters beyond tidiness: `.cargo/audit.toml` ignores
-      # RUSTSEC-2024-0388 on the stated grounds that `derivative` arrives only
-      # "transitive via opt-in zk-audit". If zk-audit ever became default that
-      # ignore would quietly become a default-path exemption, and this is the
-      # check meant to stop it.
+      # It used to back a `.cargo/audit.toml` ignore of RUSTSEC-2024-0388
+      # (`derivative`, reached via zk-audit's ark-* crates). That ignore is gone:
+      # the advisory is an unmaintained notice, which is reported, not ignored.
+      # The guard still keeps the 51 ark-* crates and their build-time
+      # proc-macros out of every default build.
       - name: Guard zk-audit feature stays opt-in
         run: |
           set -euo pipefail

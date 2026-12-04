@@ -1524,11 +1524,16 @@ impl ProxyBridge {
         };
 
         let action_fingerprint = fingerprint_action(action);
+        // Refused unless requested under the policies this relay enforces.
+        let Some(current_policy_digest) = self.current_policy_digest() else {
+            return Err(());
+        };
         match store
             .consume_approved(
                 approval_id,
                 session_scope_binding,
                 Some(action_fingerprint.as_str()),
+                &current_policy_digest,
             )
             .await
         {
@@ -1635,6 +1640,19 @@ impl ProxyBridge {
         }
     }
 
+    /// Digest of the policies this relay enforces, which approvals are bound to.
+    /// `None` only if it cannot be computed: an approval created then has no
+    /// digest and can never be consumed (fail-closed).
+    fn current_policy_digest(&self) -> Option<String> {
+        match vellaveto_canonical::policy_set_digest(&self.policies) {
+            Ok(digest) => Some(digest),
+            Err(e) => {
+                tracing::error!("Failed to compute policy digest (fail-closed): {}", e);
+                None
+            }
+        }
+    }
+
     async fn create_pending_approval(
         &self,
         action: &Action,
@@ -1655,6 +1673,7 @@ impl ProxyBridge {
                 session_scope_binding.map(ToOwned::to_owned),
                 Some(action_fingerprint),
                 containment_context,
+                self.current_policy_digest(),
             )
             .await
         {
@@ -2838,6 +2857,7 @@ impl ProxyBridge {
                                     Some(state.session_scope_binding.clone()),
                                     Some(action_fingerprint),
                                     approval_context,
+                                    self.current_policy_digest(),
                                 )
                                 .await
                             {
@@ -3026,6 +3046,7 @@ impl ProxyBridge {
                                     Some(state.session_scope_binding.clone()),
                                     Some(action_fingerprint),
                                     approval_context,
+                                    self.current_policy_digest(),
                                 )
                                 .await
                             {
@@ -3973,6 +3994,7 @@ impl ProxyBridge {
                                 Some(state.session_scope_binding.clone()),
                                 Some(action_fingerprint),
                                 approval_context,
+                                self.current_policy_digest(),
                             )
                             .await
                         {
@@ -4726,6 +4748,7 @@ impl ProxyBridge {
                                 Some(state.session_scope_binding.clone()),
                                 Some(action_fingerprint),
                                 approval_context,
+                                self.current_policy_digest(),
                             )
                             .await
                         {
@@ -11249,12 +11272,19 @@ mod tests {
 
         let action = extract_action("read_file", &json!({"path": "/tmp/test"}));
         let approval_id = store
-            .create(
+            .create_with_context(
                 action.clone(),
                 "Approval required".to_string(),
                 None,
                 None,
                 Some(fingerprint_action(&action)),
+                None,
+                Some(
+                    bridge
+                        .current_policy_digest()
+                        .expect("policy digest")
+                        .to_string(),
+                ),
             )
             .await
             .unwrap();
@@ -11678,12 +11708,19 @@ mod tests {
         let session = "session-bound-123";
 
         let approval_id = store
-            .create(
+            .create_with_context(
                 action.clone(),
                 "Approval required".to_string(),
                 Some("agent-x".to_string()),
                 Some(session.to_string()),
                 Some(fingerprint_action(&action)),
+                None,
+                Some(
+                    bridge
+                        .current_policy_digest()
+                        .expect("policy digest")
+                        .to_string(),
+                ),
             )
             .await
             .unwrap();

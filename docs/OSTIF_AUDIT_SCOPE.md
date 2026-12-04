@@ -63,7 +63,7 @@ All verdicts are **fail-closed**: errors, missing policies, and unresolved conte
 3. **Cryptographic audit chain** — verify Merkle proof generation and Ed25519 checkpoint signing
 4. **Authentication boundaries** — test OAuth/JWKS/SAML/DPoP flows for bypass opportunities
 5. **Cross-call DLP** — verify overlap buffer tracking correctly detects split secrets (Phase 71)
-6. **Schema validation** — verify JSON Schema pattern enforcement is complete (Phase 72)
+6. **Schema validation** — output-schema validation is structural only (`type`, `required`, `properties`, `additionalProperties`); `pattern` and length constraints are not enforced (README Limitations)
 
 ## Contact
 

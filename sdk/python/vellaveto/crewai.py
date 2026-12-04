@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 from vellaveto.client import ApprovalRequired, PolicyDenied, VellavetoClient
-from vellaveto.types import EvaluationContext, Verdict
+from vellaveto.types import EvaluationContext, Verdict, warn_unsent_context_fields
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +62,7 @@ class VellavetoCrewGuard:
         agent_id: Optional agent identifier.
         tenant_id: Optional tenant identifier for multi-tenant deployments.
         raise_on_deny: If True (default), raises PolicyDenied on deny verdict.
-        metadata: Additional metadata to include in evaluation context.
+        metadata: Deprecated. Not sent: the server refuses it.
     """
 
     def __init__(
@@ -81,6 +81,7 @@ class VellavetoCrewGuard:
         self._tenant_id = tenant_id
         self._raise_on_deny = raise_on_deny
         self._metadata = metadata or {}
+        warn_unsent_context_fields(session_id=session_id, metadata=metadata)
         self._call_chain: List[str] = []
         self._lock = threading.Lock()
 
@@ -98,15 +99,9 @@ class VellavetoCrewGuard:
 
     def _build_context(self, agent_role: Optional[str] = None) -> EvaluationContext:
         """Build evaluation context with current state."""
-        meta = dict(self._metadata)
-        if agent_role:
-            meta["crewai_role"] = agent_role[:MAX_FIELD_LENGTH]
         return EvaluationContext(
-            session_id=self._session_id,
             agent_id=self._agent_id,
             tenant_id=self._tenant_id,
-            call_chain=self._get_chain(),
-            metadata=meta,
         )
 
     def _extract_targets(

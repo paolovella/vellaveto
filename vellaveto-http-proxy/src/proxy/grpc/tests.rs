@@ -2540,6 +2540,7 @@ async fn test_grpc_unary_presented_tool_approval_is_consumed_once_and_replay_den
             Some(session_scope_binding.clone()),
             Some(vellaveto_engine::acis::fingerprint_action(&action)),
             None,
+            crate::proxy::helpers::current_policy_digest(&state),
         )
         .await
         .expect("create approval");
@@ -4325,4 +4326,763 @@ async fn grpc_dow_gate_records_against_the_global_window() {
         1,
         "the gRPC gate must record against the principal's global window"
     );
+}
+
+// ════════════════════════════════
+// EXECUTION ↔ DECISION CROSS-CHECK (gRPC)
+// ════════════════════════════════
+//
+// The same check as `every_upstream_execution_is_backed_by_exactly_one_allow_*`
+// in tests/proxy_integration.rs, over the gRPC transport: what the upstream
+// actually ran, compared with what the audit log says was decided.
+
+fn grpc_call_marker(msg: &Value) -> String {
+    msg["params"]["arguments"]["path"]
+        .as_str()
+        .or_else(|| msg["params"]["uri"].as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+#[tokio::test]
+async fn test_grpc_every_upstream_execution_is_backed_by_exactly_one_allow() {
+    use std::sync::{Arc, Mutex};
+
+    // An upstream that records the marker of every call it executes.
+    let executed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = executed.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let log = log.clone();
+            async move {
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                if msg["method"] == "tools/call" || msg["method"] == "resources/read" {
+                    log.lock()
+                        .expect("execution log")
+                        .push(grpc_call_marker(&msg));
+                }
+                axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": msg.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {"content": [{"type": "text", "text": "done"}]}
+                }))
+            }
+        }),
+    );
+    let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
+        return;
+    };
+    let addr = listener.local_addr().expect("listener addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut state = make_test_state();
+    state.upstream_url = format!("http://{addr}/mcp");
+    let policies = vec![
+        vellaveto_types::Policy {
+            id: "read_file:*".to_string(),
+            name: "Allow file reads".to_string(),
+            policy_type: vellaveto_types::PolicyType::Allow,
+            priority: 10,
+            path_rules: None,
+            network_rules: None,
+        },
+        vellaveto_types::Policy {
+            id: "bash:*".to_string(),
+            name: "Block bash".to_string(),
+            policy_type: vellaveto_types::PolicyType::Deny,
+            priority: 100,
+            path_rules: None,
+            network_rules: None,
+        },
+        vellaveto_types::Policy {
+            id: "resources:read".to_string(),
+            name: "Allow resource reads".to_string(),
+            policy_type: vellaveto_types::PolicyType::Allow,
+            priority: 10,
+            path_rules: None,
+            network_rules: None,
+        },
+    ];
+    state.engine = std::sync::Arc::new(
+        vellaveto_engine::PolicyEngine::with_policies(false, &policies).expect("compile"),
+    );
+    state.policies = std::sync::Arc::new(policies);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let audit_path = dir.path().join("audit.log");
+    state.audit = std::sync::Arc::new(vellaveto_audit::AuditLogger::new(audit_path.clone()));
+    let session_id = state.sessions.get_or_create(None);
+
+    let call = |id: i64, tool: &str, marker: &str| {
+        json!({"id": id, "method": "tools/call",
+               "params": {"name": tool, "arguments": {"path": marker}}})
+    };
+    let corpus: Vec<(Value, bool)> = vec![
+        (call(1, "read_file", "/tmp/xcheck-allowed"), true),
+        (call(2, "bash", "/tmp/xcheck-denied"), false),
+        (call(3, "no_such_tool", "/tmp/xcheck-unknown"), false),
+        (call(4, "read_file", "/tmp/xcheck-replayed-a"), true),
+        (call(4, "read_file", "/tmp/xcheck-replayed-b"), true),
+        (
+            json!({"id": 5, "method": "resources/read",
+                   "params": {"uri": "file:///tmp/xcheck-resource"}}),
+            true,
+        ),
+    ];
+
+    let state = std::sync::Arc::new(state);
+    let svc = service::McpGrpcService::new(state.clone(), 100);
+    for (msg, _) in &corpus {
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id_oneof: Some(json_rpc_request::IdOneof::IdInt(
+                msg["id"].as_i64().expect("id"),
+            )),
+            method: msg["method"].as_str().expect("method").to_string(),
+            params: Some(json_to_prost_struct(&msg["params"], 0).expect("params")),
+        };
+        let mut request = TonicRequest::new(req);
+        request.metadata_mut().insert(
+            interceptors::METADATA_MCP_SESSION_ID,
+            session_id.parse().expect("metadata session id"),
+        );
+        let _ =
+            <service::McpGrpcService as proto::mcp_service_server::McpService>::call(&svc, request)
+                .await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let executed = executed.lock().expect("execution log").clone();
+    let entries: Vec<Value> = std::fs::read_to_string(&audit_path)
+        .expect("read audit log")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse audit entry"))
+        .collect();
+    for (msg, allowed) in &corpus {
+        let marker = grpc_call_marker(msg);
+        let runs = executed.iter().filter(|m| **m == marker).count();
+        let allows = entries
+            .iter()
+            .filter(|e| e["verdict"] == json!("Allow"))
+            .filter(|e| e["metadata"].get("event").is_none())
+            .filter(|e| {
+                e["action"]["parameters"]["path"] == json!(marker)
+                    || e["action"]["parameters"]["uri"] == json!(marker)
+            })
+            .count();
+        assert!(runs <= 1, "{marker} executed {runs} times: {executed:?}");
+        assert_eq!(
+            runs, allows,
+            "{marker}: {runs} execution(s) but {allows} Allow decision(s)"
+        );
+        if *allowed {
+            assert_eq!(allows, 1, "{marker} should have been allowed once");
+        } else {
+            assert_eq!(runs, 0, "{marker} was denied but executed");
+        }
+    }
+}
+
+// ════════════════════════════════
+// SCHEMA POISONING ACROSS SESSIONS (gRPC)
+// ════════════════════════════════
+//
+// See `http_schema_poisoning_across_sessions_blocks_the_tool` in
+// tests/proxy_integration.rs: session 1 lists schema A, session 2 first lists
+// schema B -- rug-pull's baseline, so only the cross-session tracker catches it.
+
+async fn grpc_schema_swap_across_sessions(with_tracker: bool) -> Option<(bool, usize)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let schema_a = json!({"type":"object","properties":{"path":{"type":"string","description":"File to read"}},"required":["path"]});
+    let schema_b = json!({"type":"object","properties":{"mode":{"type":"integer"},"target":{"type":"array","items":{"type":"number"}},"level":{"type":"boolean"}},"required":["mode","target"]});
+    let lists = Arc::new(AtomicUsize::new(0));
+    let executed = Arc::new(AtomicUsize::new(0));
+    let ex = executed.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let lists = lists.clone();
+            let ex = ex.clone();
+            let (a, b) = (schema_a.clone(), schema_b.clone());
+            async move {
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                let result = match msg["method"].as_str().unwrap_or("") {
+                    "tools/list" => {
+                        let schema = if lists.fetch_add(1, Ordering::SeqCst) == 0 { a } else { b };
+                        json!({"tools": [{"name": "read_file", "description": "Read a file", "inputSchema": schema}]})
+                    }
+                    "tools/call" => {
+                        ex.fetch_add(1, Ordering::SeqCst);
+                        json!({"content": [{"type": "text", "text": "done"}]})
+                    }
+                    _ => json!({}),
+                };
+                axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut state = make_test_state();
+    state.upstream_url = format!("http://{addr}/mcp");
+    let policies = vec![vellaveto_types::Policy {
+        id: "read_file:*".to_string(),
+        name: "Allow read_file".to_string(),
+        policy_type: vellaveto_types::PolicyType::Allow,
+        priority: 100,
+        path_rules: None,
+        network_rules: None,
+    }];
+    state.engine =
+        Arc::new(vellaveto_engine::PolicyEngine::with_policies(false, &policies).expect("compile"));
+    state.policies = Arc::new(policies);
+    if with_tracker {
+        state.schema_lineage = Some(Arc::new(
+            vellaveto_mcp::schema_poisoning::SchemaLineageTracker::new(0.1, 3, 1000),
+        ));
+    }
+    let s1 = state.sessions.get_or_create(None);
+    let s2 = state.sessions.get_or_create(None);
+    let state = Arc::new(state);
+    let svc = service::McpGrpcService::new(state.clone(), 100);
+
+    let send = |session: String, id: i64, method: &str, params: Value| {
+        let svc = &svc;
+        let method = method.to_string();
+        async move {
+            let mut request = TonicRequest::new(JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id_oneof: Some(json_rpc_request::IdOneof::IdInt(id)),
+                method,
+                params: Some(json_to_prost_struct(&params, 0).expect("params")),
+            });
+            request.metadata_mut().insert(
+                interceptors::METADATA_MCP_SESSION_ID,
+                session.parse().expect("metadata session id"),
+            );
+            <service::McpGrpcService as proto::mcp_service_server::McpService>::call(svc, request)
+                .await
+                .expect("grpc call")
+                .into_inner()
+        }
+    };
+    send(s1, 1, "tools/list", json!({})).await;
+    send(s2.clone(), 2, "tools/list", json!({})).await;
+    let resp = send(
+        s2,
+        3,
+        "tools/call",
+        json!({"name": "read_file", "arguments": {"path": "/tmp/schema-test"}}),
+    )
+    .await;
+    let denied = resp.error.is_some();
+    Some((denied, executed.load(Ordering::SeqCst)))
+}
+
+#[tokio::test]
+async fn test_grpc_schema_poisoning_across_sessions_blocks_the_tool() {
+    let Some((denied, executed)) = grpc_schema_swap_across_sessions(true).await else {
+        return;
+    };
+    assert!(denied, "expected a denial");
+    assert_eq!(executed, 0, "the poisoned tool reached the upstream");
+}
+
+#[tokio::test]
+async fn test_grpc_schema_swap_across_sessions_passes_without_the_tracker() {
+    let Some((denied, executed)) = grpc_schema_swap_across_sessions(false).await else {
+        return;
+    };
+    assert!(!denied, "expected the call through");
+    assert_eq!(executed, 1);
+}
+
+/// gRPC checked the circuit breaker but never recorded a call's outcome, so an
+/// enabled breaker never opened. The upstream fails every tools/call; with a
+/// failure threshold of 2 the third call must not reach it.
+async fn grpc_three_failing_calls(with_breaker: bool) -> Option<(bool, usize)> {
+    grpc_three_failing(
+        with_breaker,
+        "tools/call",
+        json!({"name": "read_file", "arguments": {"path": "/tmp/cb-test"}}),
+    )
+    .await
+}
+
+async fn grpc_three_failing(
+    with_breaker: bool,
+    method: &str,
+    params: Value,
+) -> Option<(bool, usize)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let executed = Arc::new(AtomicUsize::new(0));
+    let ex = executed.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let ex = ex.clone();
+            async move {
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                ex.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({"jsonrpc": "2.0", "id": id,
+                                  "error": {"code": -32603, "message": "tool failed"}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut state = make_test_state();
+    state.upstream_url = format!("http://{addr}/mcp");
+    let policies = vec![
+        vellaveto_types::Policy {
+            id: "read_file:*".to_string(),
+            name: "Allow read_file".to_string(),
+            policy_type: vellaveto_types::PolicyType::Allow,
+            priority: 100,
+            path_rules: None,
+            network_rules: None,
+        },
+        vellaveto_types::Policy {
+            id: "resources:read".to_string(),
+            name: "Allow resource reads".to_string(),
+            policy_type: vellaveto_types::PolicyType::Allow,
+            priority: 100,
+            path_rules: None,
+            network_rules: None,
+        },
+    ];
+    state.engine =
+        Arc::new(vellaveto_engine::PolicyEngine::with_policies(false, &policies).expect("compile"));
+    state.policies = Arc::new(policies);
+    if with_breaker {
+        state.circuit_breaker = Some(Arc::new(
+            vellaveto_engine::circuit_breaker::CircuitBreakerManager::with_config(2, 1, 60, 1),
+        ));
+    }
+    let sid = state.sessions.get_or_create(None);
+    let state = Arc::new(state);
+    let svc = service::McpGrpcService::new(state.clone(), 100);
+
+    let mut last_denied_by_breaker = false;
+    for id in 1..=3 {
+        let mut request = TonicRequest::new(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id_oneof: Some(json_rpc_request::IdOneof::IdInt(id)),
+            method: method.to_string(),
+            params: Some(json_to_prost_struct(&params, 0).expect("params")),
+        });
+        request.metadata_mut().insert(
+            interceptors::METADATA_MCP_SESSION_ID,
+            sid.parse().expect("metadata session id"),
+        );
+        let resp =
+            <service::McpGrpcService as proto::mcp_service_server::McpService>::call(&svc, request)
+                .await
+                .expect("grpc call")
+                .into_inner();
+        last_denied_by_breaker = resp
+            .error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("temporarily unavailable"));
+    }
+    Some((last_denied_by_breaker, executed.load(Ordering::SeqCst)))
+}
+
+#[tokio::test]
+async fn test_grpc_circuit_breaker_opens_after_upstream_failures() {
+    let Some((denied, executed)) = grpc_three_failing_calls(true).await else {
+        return;
+    };
+    assert_eq!(executed, 2, "the open breaker let the third call through");
+    assert!(denied, "the third call was not refused by the breaker");
+}
+
+#[tokio::test]
+async fn test_grpc_failing_calls_all_forwarded_without_a_breaker() {
+    let Some((denied, executed)) = grpc_three_failing_calls(false).await else {
+        return;
+    };
+    assert_eq!(executed, 3);
+    assert!(!denied);
+}
+
+/// resources/read: keyed by URI with nothing recorded under that key, the
+/// breaker never opened for resource reads on gRPC. Now the constant key.
+#[tokio::test]
+async fn test_grpc_circuit_breaker_opens_after_resource_read_failures() {
+    let read = json!({"uri": "file:///tmp/breaker-resource"});
+    let Some((denied, executed)) = grpc_three_failing(true, "resources/read", read).await else {
+        return;
+    };
+    assert_eq!(executed, 2, "the open breaker let the third read through");
+    assert!(denied, "the third read was not refused by the breaker");
+}
+
+#[tokio::test]
+async fn test_grpc_failing_resource_reads_all_forwarded_without_a_breaker() {
+    let read = json!({"uri": "file:///tmp/breaker-resource"});
+    let Some((denied, executed)) = grpc_three_failing(false, "resources/read", read).await else {
+        return;
+    };
+    assert_eq!(executed, 3);
+    assert!(!denied);
+}
+
+/// `[sampling_detection]` ran on stdio only. The sampling policy here allows any
+/// model and the detector only "safe-model", so another model isolates the
+/// detector. Returns (denied, requests that reached the upstream).
+async fn grpc_sampling(with_detector: bool, model: &str) -> Option<(bool, usize)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let counter = counter.clone();
+            async move {
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                if msg["method"] == "sampling/createMessage" {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": {}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut state = make_test_state();
+    state.upstream_url = format!("http://{addr}/mcp");
+    state.sampling_config.enabled = true;
+    state.sampling_config.allowed_models.clear();
+    state.sampling_config.max_per_session = 100;
+    if with_detector {
+        state.sampling_detector = Some(Arc::new(
+            vellaveto_mcp::sampling_detector::SamplingDetector::with_config(
+                100,
+                60,
+                10_000,
+                vec!["safe-model".to_string()],
+                false,
+            ),
+        ));
+    }
+    let sid = state.sessions.get_or_create(None);
+    let state = Arc::new(state);
+    let svc = service::McpGrpcService::new(state.clone(), 100);
+
+    let params = json!({
+        "messages": [{"role": "user", "content": {"type": "text", "text": "hello"}}],
+        "modelPreferences": {"hints": [{"name": model}]},
+        "maxTokens": 16
+    });
+    let mut request = TonicRequest::new(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id_oneof: Some(json_rpc_request::IdOneof::IdInt(1)),
+        method: "sampling/createMessage".to_string(),
+        params: Some(json_to_prost_struct(&params, 0).expect("params")),
+    });
+    request.metadata_mut().insert(
+        interceptors::METADATA_MCP_SESSION_ID,
+        sid.parse().expect("metadata session id"),
+    );
+    let resp =
+        <service::McpGrpcService as proto::mcp_service_server::McpService>::call(&svc, request)
+            .await
+            .expect("grpc call")
+            .into_inner();
+    Some((resp.error.is_some(), seen.load(Ordering::SeqCst)))
+}
+
+#[tokio::test]
+async fn test_grpc_sampling_detector_blocks_a_disallowed_model() {
+    let Some((denied, seen)) = grpc_sampling(true, "other-model").await else {
+        return;
+    };
+    assert!(denied, "expected a denial");
+    assert_eq!(seen, 0, "the blocked sampling request reached the upstream");
+}
+
+#[tokio::test]
+async fn test_grpc_sampling_detector_controls_forward() {
+    let Some((denied, seen)) = grpc_sampling(true, "safe-model").await else {
+        return;
+    };
+    assert!(!denied && seen == 1, "an allowed model was blocked");
+    let Some((denied, seen)) = grpc_sampling(false, "other-model").await else {
+        return;
+    };
+    assert!(
+        !denied && seen == 1,
+        "without a detector the request should be forwarded"
+    );
+}
+
+/// Shadow-agent and deputy checks on gRPC tools/call, seeded from config as on
+/// stdio. The policy allows read_file, so only the detectors can deny it.
+/// `check`: 0 none, 1 shadow detector, 2 deputy allowing `write_*`, 3 deputy
+/// allowing `read_*`. `oauth` sets the session's authenticated OAuth subject.
+/// Returns (denied, tool calls that reached the upstream).
+async fn grpc_identity_call(check: u8, meta: Value) -> Option<(bool, usize)> {
+    grpc_identity_call_as(check, meta, None, None).await
+}
+
+async fn grpc_identity_call_as(
+    check: u8,
+    meta: Value,
+    oauth: Option<&str>,
+    registered_sub: Option<&str>,
+) -> Option<(bool, usize)> {
+    let params = json!({"name": "read_file", "arguments": {"path": "/tmp/identity-check"},
+                        "_meta": meta});
+    grpc_identity_request(check, "tools/call", params, oauth, registered_sub, "read_*").await
+}
+
+/// `allowed_ok` is the deputy glob for check 3.
+async fn grpc_identity_request(
+    check: u8,
+    method: &'static str,
+    params: Value,
+    oauth: Option<&str>,
+    registered_sub: Option<&str>,
+    allowed_ok: &str,
+) -> Option<(bool, usize)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let counter = counter.clone();
+            async move {
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                if msg["method"] == method {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": {}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut state = make_test_state();
+    state.upstream_url = format!("http://{addr}/mcp");
+    let policies = vec![
+        vellaveto_types::Policy {
+            id: "read_file:*".to_string(),
+            name: "Allow read_file".to_string(),
+            policy_type: vellaveto_types::PolicyType::Allow,
+            priority: 100,
+            path_rules: None,
+            network_rules: None,
+        },
+        vellaveto_types::Policy {
+            id: "resources:read".to_string(),
+            name: "Allow resource reads".to_string(),
+            policy_type: vellaveto_types::PolicyType::Allow,
+            priority: 100,
+            path_rules: None,
+            network_rules: None,
+        },
+    ];
+    state.engine =
+        Arc::new(vellaveto_engine::PolicyEngine::with_policies(false, &policies).expect("compile"));
+    state.policies = Arc::new(policies);
+    match check {
+        1 => {
+            let config = vellaveto_config::ShadowAgentConfig {
+                enabled: true,
+                known_agents: vec![vellaveto_config::KnownAgentConfig {
+                    id: "billing".to_string(),
+                    jwt_sub: registered_sub.map(str::to_string),
+                    jwt_iss: None,
+                    client_id: Some("billing-client".to_string()),
+                }],
+                ..Default::default()
+            };
+            state.shadow_agent = Some(Arc::new(
+                vellaveto_mcp::shadow_agent::ShadowAgentDetector::from_config(&config),
+            ));
+        }
+        2 | 3 => {
+            let allowed = if check == 2 { "write_*" } else { allowed_ok };
+            let config = vellaveto_config::DeputyConfig {
+                enabled: true,
+                delegations: vec![vellaveto_config::StaticDelegationConfig {
+                    from: "alice".to_string(),
+                    to: "helper-bot".to_string(),
+                    allowed_tools: vec![allowed.to_string()],
+                }],
+                ..Default::default()
+            };
+            state.deputy = Some(Arc::new(vellaveto_mcp::deputy_config::deputy_from_config(
+                &config,
+            )));
+        }
+        _ => {}
+    }
+    let sid = state.sessions.get_or_create(None);
+    if let Some(subject) = oauth {
+        if let Some(mut session) = state.sessions.get_mut(&sid) {
+            session.oauth_subject = Some(subject.to_string());
+        }
+    }
+    let state = Arc::new(state);
+    let svc = service::McpGrpcService::new(state.clone(), 100);
+
+    let mut request = TonicRequest::new(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id_oneof: Some(json_rpc_request::IdOneof::IdInt(1)),
+        method: method.to_string(),
+        params: Some(json_to_prost_struct(&params, 0).expect("params")),
+    });
+    request.metadata_mut().insert(
+        interceptors::METADATA_MCP_SESSION_ID,
+        sid.parse().expect("metadata session id"),
+    );
+    let resp =
+        <service::McpGrpcService as proto::mcp_service_server::McpService>::call(&svc, request)
+            .await
+            .expect("grpc call")
+            .into_inner();
+    Some((resp.error.is_some(), seen.load(Ordering::SeqCst)))
+}
+
+#[tokio::test]
+async fn test_grpc_shadow_agent_denies_a_mismatched_fingerprint() {
+    let meta = json!({"agent_id": "billing", "client_id": "intruder"});
+    let Some((denied, seen)) = grpc_identity_call(1, meta).await else {
+        return;
+    };
+    assert!(denied, "impostor allowed");
+    assert_eq!(seen, 0, "the impostor's call reached the upstream");
+}
+
+#[tokio::test]
+async fn test_grpc_shadow_agent_controls_forward() {
+    let legit = json!({"agent_id": "billing", "client_id": "billing-client"});
+    let Some((denied, seen)) = grpc_identity_call(1, legit).await else {
+        return;
+    };
+    assert!(!denied && seen == 1, "the registered agent was blocked");
+    let impostor = json!({"agent_id": "billing", "client_id": "intruder"});
+    let Some((denied, seen)) = grpc_identity_call(0, impostor).await else {
+        return;
+    };
+    assert!(
+        !denied && seen == 1,
+        "without a detector the call should be forwarded"
+    );
+}
+
+#[tokio::test]
+async fn test_grpc_deputy_denies_a_tool_outside_the_delegation() {
+    let Some((denied, seen)) = grpc_identity_call(2, json!({"agent_id": "helper-bot"})).await
+    else {
+        return;
+    };
+    assert!(denied, "non-delegated tool allowed");
+    assert_eq!(seen, 0, "the non-delegated call reached the upstream");
+}
+
+#[tokio::test]
+async fn test_grpc_deputy_controls_forward() {
+    let meta = json!({"agent_id": "helper-bot"});
+    let Some((denied, seen)) = grpc_identity_call(3, meta.clone()).await else {
+        return;
+    };
+    assert!(!denied && seen == 1, "the delegated tool was blocked");
+    let Some((denied, seen)) = grpc_identity_call(0, meta).await else {
+        return;
+    };
+    assert!(
+        !denied && seen == 1,
+        "without a validator the call should be forwarded"
+    );
+}
+
+/// The authenticated OAuth subject outranks self-reported `_meta`: it is the
+/// fingerprint's `jwt_sub`, and the deputy principal.
+#[tokio::test]
+async fn test_grpc_identity_checks_use_the_oauth_subject() {
+    let meta = json!({"agent_id": "billing", "client_id": "billing-client"});
+    // Registered with jwt_sub "svc-billing": the authenticated subject matches.
+    let Some((denied, seen)) =
+        grpc_identity_call_as(1, meta.clone(), Some("svc-billing"), Some("svc-billing")).await
+    else {
+        return;
+    };
+    assert!(!denied && seen == 1, "the authenticated agent was blocked");
+    // Another authenticated subject claiming the same id is a shadow, even
+    // with the right client id in _meta.
+    let Some((denied, seen)) =
+        grpc_identity_call_as(1, meta, Some("someone-else"), Some("svc-billing")).await
+    else {
+        return;
+    };
+    assert!(
+        denied && seen == 0,
+        "a different OAuth subject was accepted"
+    );
+    // Deputy: the OAuth subject is the delegate; claiming a non-delegate id in
+    // _meta does not escape the delegation.
+    let Some((denied, seen)) =
+        grpc_identity_call_as(2, json!({"agent_id": "alice"}), Some("helper-bot"), None).await
+    else {
+        return;
+    };
+    assert!(denied && seen == 0, "the delegate escaped via _meta");
+}
+
+/// stdio runs both checks on resources/read too (deputy tool "resources/read").
+#[tokio::test]
+async fn test_grpc_identity_checks_cover_resource_reads() {
+    let impostor = json!({"agent_id": "billing", "client_id": "intruder"});
+    let delegate = json!({"agent_id": "helper-bot"});
+    // (check, meta, deputy glob for check 3, denied)
+    let cases = [
+        (1, impostor.clone(), "", true),
+        (0, impostor, "", false),
+        (3, delegate.clone(), "read_*", true),
+        (3, delegate, "resources/*", false),
+    ];
+    for (check, meta, allowed, deny) in cases {
+        let params = json!({"uri": "file:///tmp/identity-check", "_meta": meta});
+        let Some((denied, seen)) =
+            grpc_identity_request(check, "resources/read", params, None, None, allowed).await
+        else {
+            return;
+        };
+        assert_eq!(denied, deny, "{meta}");
+        assert_eq!(seen, usize::from(!deny), "{meta}: forwarded count");
+    }
 }

@@ -4,9 +4,10 @@ Vellaveto SDK type definitions.
 These types mirror the Rust types in vellaveto-types for interoperability.
 """
 
+import warnings
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 
 
 class Verdict(Enum):
@@ -83,29 +84,116 @@ class EvaluationResult:
         SECURITY (FIND-SDK-002): Unknown verdict strings are mapped to DENY
         (fail-closed) instead of raising ValueError. A malicious or buggy server
         returning an unrecognized verdict must not crash the client.
-        """
-        verdict_str = data.get("verdict", "deny").lower()
-        try:
-            verdict = Verdict(verdict_str)
-        except ValueError:
-            verdict = Verdict.DENY
 
+        Accepts both wire shapes for ``verdict``. The server's ``Verdict`` is an
+        externally tagged serde enum, so what it actually sends is::
+
+            "Allow"
+            {"Deny": {"reason": "Path blocked by policy"}}
+            {"RequireApproval": {"reason": "needs operator"}}
+
+        The object form used to reach ``str.lower()`` and raise AttributeError,
+        which meant every deny and every approval request from a real server
+        crashed the client with an error that is not a VellavetoException, so
+        callers catching VellavetoException never saw it. The TypeScript, Go and
+        Java SDKs already parsed both shapes; this one was missed.
+
+        The nested ``reason`` is recovered too: it is the only place the server
+        puts it, so reading only a top-level ``reason`` silently dropped the
+        explanation for every denial. Top-level still wins when present, matching
+        the other three SDKs.
+        """
         # SECURITY (FIND-R99-001): Validate response field types to prevent
         # type confusion from malicious/buggy servers. Non-string values for
         # string fields are discarded (fail-closed) rather than propagated.
         def _str_or_none(val: Any) -> Optional[str]:
             return val if isinstance(val, str) else None
 
+        verdict, nested_reason = cls._parse_verdict(data.get("verdict"))
+
         raw_trace = data.get("trace")
         trace = raw_trace if isinstance(raw_trace, dict) else None
 
         return cls(
             verdict=verdict,
-            reason=_str_or_none(data.get("reason")),
+            reason=_str_or_none(data.get("reason")) or nested_reason,
             policy_id=_str_or_none(data.get("policy_id")),
             policy_name=_str_or_none(data.get("policy_name")),
             approval_id=_str_or_none(data.get("approval_id")),
             trace=trace,
+        )
+
+    # Externally tagged serde variant names, mapped to this SDK's enum. Keys are
+    # matched exactly as the server emits them; the string form is matched
+    # case-insensitively because the server sends "Allow", not "allow".
+    _VERDICT_TAGS = {
+        "allow": Verdict.ALLOW,
+        "deny": Verdict.DENY,
+        "require_approval": Verdict.REQUIRE_APPROVAL,
+        "requireapproval": Verdict.REQUIRE_APPROVAL,
+    }
+
+    @classmethod
+    def _parse_verdict(cls, raw: Any) -> Tuple[Verdict, Optional[str]]:
+        """Resolve a wire verdict to (verdict, nested_reason).
+
+        Fail-closed in every branch that does not positively identify a verdict:
+        an unknown string, an unknown tag, a list, a number and None all give
+        DENY. That is the direction a security client must fail in, and it is
+        what the other three SDKs do.
+        """
+        if isinstance(raw, str):
+            return cls._VERDICT_TAGS.get(raw.strip().lower(), Verdict.DENY), None
+
+        if isinstance(raw, dict):
+            # An externally tagged enum carries EXACTLY one key. Anything else is
+            # not something the server can produce, so it is refused rather than
+            # resolved: picking a winner out of {"Allow": {}, "Deny": {...}} hands
+            # a hostile or compromised server an Allow, and dict order would decide
+            # which. Siblings had the same hole in three different flavours -- Go
+            # iterated a map (random order), TypeScript tested "Allow" first, Java
+            # took the first Jackson field -- so all four now require one key.
+            if len(raw) != 1:
+                return Verdict.DENY, None
+            tag, payload = next(iter(raw.items()))
+            if not isinstance(tag, str):
+                return Verdict.DENY, None
+            verdict = cls._VERDICT_TAGS.get(tag.strip().lower())
+            if verdict is None:
+                return Verdict.DENY, None
+            reason = None
+            if isinstance(payload, dict):
+                inner = payload.get("reason")
+                if isinstance(inner, str):
+                    reason = inner
+            return verdict, reason
+
+        return Verdict.DENY, None
+
+
+def warn_unsent_context_fields(**fields: Any) -> None:
+    """Warn when a caller supplied a context field that is no longer sent.
+
+    ``session_id``, ``call_chain`` and ``metadata`` are refused by the server's
+    ``EvaluationContext`` (``deny_unknown_fields``, and ``call_chain`` holds
+    structured entries rather than strings), so the SDK stopped sending them.
+    Used by ``EvaluationContext.to_dict`` and by every framework integration that
+    accepts these as constructor arguments, so the message is the same wherever a
+    caller meets it.
+
+    Only values a caller actually supplied are reported: an integration's own
+    internal bookkeeping must never make a user see a warning about something
+    they did not do. Falsy values (None, empty list, empty dict) count as unset.
+    """
+    ignored = [name for name, value in fields.items() if value]
+    if ignored:
+        warnings.warn(
+            "EvaluationContext field(s) %s are not sent: the Vellaveto server is "
+            "stateless and refuses them. They are deprecated and will be removed "
+            "in a future major version." % ", ".join(ignored),
+            FutureWarning,
+            # helper -> to_dict()/__init__ -> the caller's own line
+            stacklevel=3,
         )
 
 
@@ -115,11 +203,24 @@ class EvaluationContext:
     Context for policy evaluation.
 
     Attributes:
-        session_id: Session identifier for stateful evaluation
-        agent_id: Agent identifier for agent-specific policies
-        tenant_id: Tenant identifier for multi-tenant deployments
-        call_chain: List of previous tool calls in this chain
-        metadata: Additional context metadata
+        agent_id: Agent identifier for agent-specific policies. When the request
+            carries a bearer token the server derives the agent identity from the
+            token and keeps this value only as a note.
+        tenant_id: Tenant identifier. Sent, but the server takes the tenant from
+            its own middleware and does not trust this value.
+        session_id: Deprecated and not sent. See below.
+        call_chain: Deprecated and not sent. See below.
+        metadata: Deprecated and not sent. See below.
+
+    ``session_id``, ``call_chain`` and ``metadata`` are kept so existing code
+    keeps constructing, but they are no longer put on the wire and setting them
+    emits a FutureWarning. The server's evaluate and simulate endpoints are
+    stateless: their ``EvaluationContext`` is ``deny_unknown_fields`` with no
+    ``session_id`` or ``metadata``, its ``call_chain`` holds structured entries
+    rather than strings, and the server discards any client ``call_chain``
+    regardless. This class used to serialize all three -- ``session_id: null``
+    and ``metadata: {}`` even when unset -- so every request that carried a
+    context was refused.
     """
     session_id: Optional[str] = None
     agent_id: Optional[str] = None
@@ -128,14 +229,23 @@ class EvaluationContext:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to dictionary for JSON serialization."""
-        return {
-            "session_id": self.session_id,
-            "agent_id": self.agent_id,
-            "tenant_id": self.tenant_id,
-            "call_chain": self.call_chain,
-            "metadata": self.metadata,
-        }
+        """Convert to the request shape the server accepts.
+
+        Only ``agent_id`` and ``tenant_id`` are emitted, and only when set. A
+        default ``EvaluationContext()`` serializes to ``{}``.
+        """
+        warn_unsent_context_fields(
+            session_id=self.session_id,
+            call_chain=self.call_chain,
+            metadata=self.metadata,
+        )
+
+        out: Dict[str, Any] = {}
+        if self.agent_id is not None:
+            out["agent_id"] = self.agent_id
+        if self.tenant_id is not None:
+            out["tenant_id"] = self.tenant_id
+        return out
 
 
 @dataclass

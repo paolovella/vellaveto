@@ -1,0 +1,157 @@
+name: SDK Live Contract
+
+# The only CI job that runs the SDKs against a real server.
+#
+# Every SDK suite mocks HTTP, so it can only show that an SDK agrees with
+# itself. Three separate wire bugs shipped that way behind green suites: the
+# Python SDK raised AttributeError on every deny; every SDK sent request
+# context the server refuses, so no Python integration ever got a decision;
+# and Go/TypeScript/Java simulator, config, policy-list and approval methods
+# could not parse what the server returns.
+#
+# This builds the server, starts it with examples/default.toml and a random
+# API key, and runs each SDK's live test against it, using the shared
+# expectations in sdk/contract/live-cases.json.
+#
+# Each SDK step runs whenever the server started, so one SDK failing does not
+# hide the others' results.
+#
+# It triggers on server-side changes too: the four per-SDK workflows only run
+# on sdk/<lang>/**, so a serde change in a server crate never ran them.
+# scripts/check-sdk-live-contract.sh (run by ci.yml) fails if these triggers
+# narrow or VELLAVETO_LIVE_REQUIRED is dropped.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "sdk/**"
+      - "vellaveto-*/**"
+      - "examples/default.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/sdk-live-contract.yml"
+      - "scripts/check-sdk-live-contract.sh"
+  pull_request:
+    paths:
+      - "sdk/**"
+      - "vellaveto-*/**"
+      - "examples/default.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/sdk-live-contract.yml"
+      - "scripts/check-sdk-live-contract.sh"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  VELLAVETO_LIVE_URL: http://127.0.0.1:3000
+  # A missing or unreachable server fails the live tests instead of skipping them.
+  VELLAVETO_LIVE_REQUIRED: "1"
+
+jobs:
+  live:
+    name: SDKs against a real server
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Check the gate's own wiring
+        run: bash scripts/check-sdk-live-contract.sh
+
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          cache-on-failure: true
+
+      - name: Build the server
+        run: cargo build --locked -p vellaveto-server --bin vellaveto
+
+      - name: Start the server
+        id: server
+        run: |
+          key="$(openssl rand -hex 32)"
+          echo "::add-mask::${key}"
+          echo "VELLAVETO_API_KEY=${key}" >> "$GITHUB_ENV"
+          VELLAVETO_API_KEY="${key}" nohup target/debug/vellaveto serve \
+            --config examples/default.toml --port 3000 > "${RUNNER_TEMP}/server.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -sf "${VELLAVETO_LIVE_URL}/health" > /dev/null; then
+              echo "server is up"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "server did not become healthy" >&2
+          cat "${RUNNER_TEMP}/server.log" >&2
+          exit 1
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        with:
+          python-version: "3.12"
+
+      - name: Python SDK
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        working-directory: sdk/python
+        run: |
+          pip install --require-hashes --no-deps -r requirements-dev.txt
+          python -m pytest -v --tb=short tests/test_live_server.py
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        with:
+          go-version: "1.23"
+
+      - name: Go SDK
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        working-directory: sdk/go
+        run: go test -count=1 -v -run TestLive ./
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        with:
+          node-version: "22"
+
+      - name: TypeScript SDK
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        working-directory: sdk/typescript
+        run: |
+          npm ci --ignore-scripts
+          npx jest tests/live.test.ts
+
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Java SDK
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        working-directory: sdk/java
+        run: mvn -B test -Dtest=LiveServerTest -Dsurefire.failIfNoSpecifiedTests=false
+
+      - name: Server log
+        if: always()
+        run: cat "${RUNNER_TEMP}/server.log" || true

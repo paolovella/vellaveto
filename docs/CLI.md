@@ -4,7 +4,7 @@
 
 ```bash
 # Start the HTTP policy server
-vellaveto serve --config policy.toml [--port 3000] [--bind 127.0.0.1] [--allow-anonymous] [--open]
+vellaveto serve --config policy.toml [--port 3000] [--bind 127.0.0.1] [--data-dir DIR] [--allow-anonymous] [--open]
 
 # One-shot evaluation (no server needed)
 vellaveto evaluate --tool file --function read \

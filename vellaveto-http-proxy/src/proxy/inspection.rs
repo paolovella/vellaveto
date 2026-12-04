@@ -793,6 +793,8 @@ pub(super) async fn check_sse_for_rug_pull_and_manifest(
                 &state.sessions,
                 &state.audit,
                 &state.known_tools,
+                state.schema_lineage.as_deref(),
+                state.governance.block_tool_drift,
             )
             .await;
 
@@ -878,6 +880,9 @@ pub(super) fn register_schemas_from_sse(sse_bytes: &[u8], state: &ProxyState) {
     }
 }
 
+/// Bound on distinct response ids one SSE stream may record on the circuit breaker.
+const MAX_BREAKER_IDS_PER_STREAM: usize = 256;
+
 /// Validate `structuredContent` in SSE JSON-RPC payloads against registered output schemas.
 ///
 /// Returns `true` when at least one schema violation is detected.
@@ -892,6 +897,8 @@ pub(super) async fn scan_sse_events_for_output_schema(
     let normalized = sse_text.replace("\r\n", "\n").replace('\r', "\n");
 
     let mut violation_found = false;
+    // Response ids whose outcome this stream already recorded on the breaker.
+    let mut breaker_recorded: std::collections::HashSet<String> = std::collections::HashSet::new();
     for event in normalized.split("\n\n") {
         let mut data_parts: Vec<&str> = Vec::new();
         for line in event.lines() {
@@ -912,6 +919,28 @@ pub(super) async fn scan_sse_events_for_output_schema(
         let Ok(json_val) = serde_json::from_str::<Value>(&data_payload) else {
             continue;
         };
+        // Record each call's outcome on the circuit breaker once per response
+        // id. Peek, don't consume: the structuredContent check below must still
+        // find the tracked tool even if an earlier event reused the same id.
+        if json_val.get("result").is_some() || json_val.get("error").is_some() {
+            if let Some(id_key) = json_val.get("id").map(|v| v.to_string()) {
+                if breaker_recorded.len() < MAX_BREAKER_IDS_PER_STREAM
+                    && breaker_recorded.insert(id_key)
+                {
+                    if let Some(tool) = super::call_chain::peek_tracked_tool_call(
+                        &state.sessions,
+                        session_id,
+                        json_val.get("id"),
+                    ) {
+                        super::helpers::record_circuit_outcome(
+                            state,
+                            &tool,
+                            json_val.get("error").is_some(),
+                        );
+                    }
+                }
+            }
+        }
         let Some(result) = json_val.get("result") else {
             continue;
         };

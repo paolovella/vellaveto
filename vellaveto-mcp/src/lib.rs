@@ -24,6 +24,7 @@ pub mod agent_message;
 // `capability_token` is the delegation token crypto operations module.
 
 pub mod a2a_integrity;
+pub mod agent_meta;
 pub mod agent_trust;
 pub mod attack_sim;
 pub mod auth_level;
@@ -31,6 +32,7 @@ pub mod browser_agent_defense;
 pub mod capability;
 pub mod capability_token;
 pub mod data_flow;
+pub mod deputy_config;
 pub mod did_plc;
 #[cfg(feature = "discovery")]
 pub mod discovery;

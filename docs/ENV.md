@@ -7,8 +7,8 @@ Environment variables override values set in the config file.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `VELLAVETO_API_KEY` | *(required)* | Bearer token for all authenticated endpoints |
-| `VELLAVETO_SIGNING_KEY` | *(auto-generated)* | Hex-encoded 32-byte Ed25519 seed for audit checkpoints |
-| `VELLAVETO_CHECKPOINT_INTERVAL` | `300` | Seconds between automatic audit checkpoints (0 to disable) |
+| `VELLAVETO_SIGNING_KEY` | *(key file)* | Hex-encoded 32-byte Ed25519 seed for audit checkpoints. Unset: a `0600` `<log>.signing-key` file beside the audit log, created once and reused; per-process only if that cannot be created |
+| `VELLAVETO_CHECKPOINT_INTERVAL` | `300` | Seconds between automatic audit checkpoints (0 to disable); server, both proxies and the shield |
 | `VELLAVETO_TRUSTED_PROXIES` | *(none)* | Comma-separated trusted proxy IPs for X-Forwarded-For |
 | `VELLAVETO_CORS_ORIGINS` | *(localhost)* | Comma-separated allowed CORS origins (`*` for any) |
 | `VELLAVETO_LOG_MAX_SIZE` | `104857600` | Max audit log size in bytes before rotation (0 to disable) |

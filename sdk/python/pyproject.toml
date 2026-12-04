@@ -126,3 +126,10 @@ disable_error_code = ["import-untyped"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# The context-field deprecation is an ERROR under test. It must only ever fire for
+# something a caller supplied, never for this SDK's own bookkeeping -- a leak of
+# that kind once made ComposioGuard warn twice and blame its own line. Tests that
+# exercise the warning wrap it in pytest.warns, which still captures it.
+filterwarnings = [
+    "error:EvaluationContext field:FutureWarning",
+]

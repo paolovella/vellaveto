@@ -39,9 +39,14 @@ const MAX_CALL_CHAIN = 20;
 const MAX_FIELD_LENGTH = 256;
 const MAX_TARGETS = 100;
 
+let warnedUnsentPermissionOptions = false;
+
 /** Options for VellavetoToolPermission. */
 export interface ToolPermissionOptions {
-  /** Session identifier for audit correlation. */
+  /**
+   * @deprecated Not sent. The server is stateless and refuses a session_id
+   * field. Setting this warns once.
+   */
   sessionId?: string;
   /** Agent identifier. */
   agentId?: string;
@@ -49,7 +54,10 @@ export interface ToolPermissionOptions {
   tenantId?: string;
   /** Deny on evaluation errors (default: true, fail-closed). */
   denyOnError?: boolean;
-  /** Additional metadata for evaluation context. */
+  /**
+   * @deprecated Not sent. The server refuses a metadata field. Setting this
+   * warns once.
+   */
   metadata?: Record<string, unknown>;
 }
 
@@ -75,6 +83,19 @@ export class VellavetoToolPermission {
     this.tenantId = options.tenantId;
     this.denyOnError = options.denyOnError ?? true;
     this.metadata = options.metadata ?? {};
+    // Only what the CALLER supplied is reported. The call chain this class
+    // tracks itself must never make a user see a warning.
+    const unsent: string[] = [];
+    if (options.sessionId) unsent.push("sessionId");
+    if (options.metadata && Object.keys(options.metadata).length > 0) unsent.push("metadata");
+    if (unsent.length > 0 && !warnedUnsentPermissionOptions) {
+      warnedUnsentPermissionOptions = true;
+      console.warn(
+        `[vellaveto] WARNING: VellavetoToolPermission option(s) ${unsent.join(", ")} are not sent: ` +
+          "the Vellaveto server is stateless and refuses them. They are deprecated " +
+          "and will be removed in a future major version."
+      );
+    }
   }
 
   private appendChain(entry: string): void {
@@ -84,17 +105,16 @@ export class VellavetoToolPermission {
     }
   }
 
-  private buildContext(agentName?: string): EvaluationContext {
-    const meta: Record<string, unknown> = { ...this.metadata, sdk: "claude_agent_sdk" };
-    if (agentName) {
-      meta.claude_agent_name = agentName.slice(0, MAX_FIELD_LENGTH);
-    }
+  /**
+   * Only agent_id and tenant_id: the server's EvaluationContext is
+   * deny_unknown_fields. This used to add metadata unconditionally
+   * ({ sdk: "claude_agent_sdk" }), so every call this integration made was
+   * refused with 422 and, with denyOnError defaulting to true, denied.
+   */
+  private buildContext(): EvaluationContext {
     return {
-      session_id: this.sessionId,
       agent_id: this.agentId,
       tenant_id: this.tenantId,
-      call_chain: [...this.callChain],
-      metadata: meta,
     };
   }
 
@@ -137,7 +157,8 @@ export class VellavetoToolPermission {
    *
    * @param toolName - Name of the tool being called.
    * @param args - Tool call arguments.
-   * @param agentName - Optional agent name for context.
+   * @param agentName - Accepted for compatibility and not sent: it used to go
+   *   into metadata, which the server refuses.
    * @returns True if allowed, false if denied.
    * @throws ApprovalRequired if the action requires human approval.
    */
@@ -146,9 +167,11 @@ export class VellavetoToolPermission {
     args: Record<string, unknown>,
     agentName?: string
   ): Promise<boolean> {
+    // Kept in the signature for compatibility; deliberately not sent (see @param).
+    void agentName;
     try {
       const { paths, domains } = this.extractTargets(args);
-      const ctx = this.buildContext(agentName);
+      const ctx = this.buildContext();
 
       const result = await this.client.evaluate(
         {
@@ -191,7 +214,8 @@ export class VellavetoToolPermission {
    * configuration based on the current policy state.
    *
    * @param availableTools - List of tool names to filter.
-   * @param agentName - Optional agent name for context.
+   * @param agentName - Accepted for compatibility and not sent: it used to go
+   *   into metadata, which the server refuses.
    * @returns Filtered list of allowed tool names.
    */
   async filterAllowedTools(
@@ -217,7 +241,8 @@ export class VellavetoToolPermission {
    *
    * @param fn - The tool function to wrap.
    * @param toolName - Override tool name (defaults to function name).
-   * @param agentName - Optional agent name for context.
+   * @param agentName - Accepted for compatibility and not sent: it used to go
+   *   into metadata, which the server refuses.
    * @returns Wrapped function with policy enforcement.
    */
   wrapTool<T extends (...args: unknown[]) => unknown>(

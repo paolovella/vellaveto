@@ -215,23 +215,48 @@ class TestEvaluationContext:
         assert ctx.call_chain == ["tool_a", "tool_b"]
         assert ctx.metadata == {"key": "value"}
 
-    def test_to_dict(self):
-        ctx = EvaluationContext(
-            session_id="sess-1",
-            agent_id="agent-1",
-        )
-        d = ctx.to_dict()
-        assert d["session_id"] == "sess-1"
-        assert d["agent_id"] == "agent-1"
-        assert d["tenant_id"] is None
-        assert d["call_chain"] == []
-        assert d["metadata"] == {}
+    def test_to_dict_sends_only_what_the_server_accepts(self):
+        """session_id is kept on the type but never serialized.
 
-    def test_to_dict_keys(self):
-        ctx = EvaluationContext()
-        d = ctx.to_dict()
-        expected_keys = {"session_id", "agent_id", "tenant_id", "call_chain", "metadata"}
-        assert set(d.keys()) == expected_keys
+        This test used to assert ``d["session_id"] == "sess-1"`` -- i.e. that the
+        SDK put on the wire a field the server's deny_unknown_fields
+        EvaluationContext refuses, which got every such request rejected.
+        """
+        ctx = EvaluationContext(session_id="sess-1", agent_id="agent-1")
+        with pytest.warns(FutureWarning, match="session_id"):
+            d = ctx.to_dict()
+        assert d == {"agent_id": "agent-1"}
+
+    def test_default_context_serializes_to_empty(self):
+        """The default used to serialize session_id: null and metadata: {}.
+
+        Both keys are refused by the server, so every Python request carrying
+        ANY context -- including a bare EvaluationContext() -- was rejected.
+        """
+        import warnings as _w
+
+        with _w.catch_warnings():
+            _w.simplefilter("error")  # a default context must not warn
+            assert EvaluationContext().to_dict() == {}
+
+    def test_to_dict_keys_are_server_accepted_only(self):
+        d = EvaluationContext(agent_id="a", tenant_id="t").to_dict()
+        assert set(d.keys()) == {"agent_id", "tenant_id"}
+
+    @pytest.mark.parametrize(
+        "kwargs, field",
+        [
+            ({"session_id": "s"}, "session_id"),
+            ({"metadata": {"k": "v"}}, "metadata"),
+            ({"call_chain": ["tool_a"]}, "call_chain"),
+        ],
+    )
+    def test_each_deprecated_field_warns_and_is_dropped(self, kwargs, field):
+        ctx = EvaluationContext(agent_id="a", **kwargs)
+        with pytest.warns(FutureWarning, match=field):
+            d = ctx.to_dict()
+        assert field not in d
+        assert d == {"agent_id": "a"}
 
     def test_context_mutable_defaults_isolated(self):
         c1 = EvaluationContext()
@@ -371,3 +396,123 @@ class TestZkSchedulerStatus:
         assert status.active is False
         assert status.last_proved_sequence is None
         assert status.last_proof_at is None
+
+
+class TestServerWireVerdictShape:
+    """The verdict shapes a real server actually sends.
+
+    Every pre-existing test in this file and in test_client.py mocks the
+    response as ``{"verdict": "deny", "reason": "..."}`` -- flat, lowercase,
+    reason at the top level. The server does not send that. ``Verdict`` is an
+    externally tagged serde enum, so ``serde_json`` emits::
+
+        "Allow"
+        {"Deny": {"reason": "Path blocked by policy"}}
+        {"RequireApproval": {"reason": "needs operator"}}
+
+    The literals below were taken from running serde_json over the real
+    ``vellaveto_types::Verdict``, not written from memory. Because the fixtures
+    agreed with the client instead of with the server, the suite stayed green
+    while the object form reached ``str.lower()`` and raised AttributeError on
+    every deny and every approval request.
+
+    These cases are the regression gate for that. If the server's
+    representation ever changes, ``test_verdict_wire_shape_is_externally_tagged``
+    in vellaveto-types fails on the Rust side and these literals are what it is
+    checked against.
+    """
+
+    ALLOW_WIRE = "Allow"
+    DENY_WIRE = {"Deny": {"reason": "Path blocked by policy"}}
+    APPROVAL_WIRE = {"RequireApproval": {"reason": "needs operator"}}
+
+    def test_allow_object_free_form_parses(self):
+        r = EvaluationResult.from_dict({"verdict": self.ALLOW_WIRE})
+        assert r.verdict == Verdict.ALLOW
+
+    def test_deny_object_form_parses_and_keeps_reason(self):
+        r = EvaluationResult.from_dict({"verdict": self.DENY_WIRE})
+        assert r.verdict == Verdict.DENY
+        # The nested reason is the ONLY place the server puts it.
+        assert r.reason == "Path blocked by policy"
+
+    def test_require_approval_object_form_parses_and_keeps_reason(self):
+        r = EvaluationResult.from_dict(
+            {"verdict": self.APPROVAL_WIRE, "approval_id": "a-1"}
+        )
+        assert r.verdict == Verdict.REQUIRE_APPROVAL
+        assert r.reason == "needs operator"
+        assert r.approval_id == "a-1"
+
+    def test_object_form_does_not_raise(self):
+        """The original bug was an AttributeError, not a wrong verdict.
+
+        It escaped `except VellavetoException` entirely, so it is worth pinning
+        that no exception leaves this call at all.
+        """
+        for wire in (self.ALLOW_WIRE, self.DENY_WIRE, self.APPROVAL_WIRE):
+            EvaluationResult.from_dict({"verdict": wire})
+
+    def test_capitalised_string_form_parses(self):
+        """A unit variant arrives as "Allow", capitalised, not "allow"."""
+        assert EvaluationResult.from_dict({"verdict": "Allow"}).verdict == Verdict.ALLOW
+
+    def test_top_level_reason_still_wins(self):
+        """Backward compatibility with the flat shape the old tests assumed."""
+        r = EvaluationResult.from_dict(
+            {"verdict": {"Deny": {"reason": "nested"}}, "reason": "top"}
+        )
+        assert r.reason == "top"
+
+    def test_flat_lowercase_shape_still_parses(self):
+        r = EvaluationResult.from_dict({"verdict": "deny", "reason": "flat"})
+        assert r.verdict == Verdict.DENY
+        assert r.reason == "flat"
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            None,
+            123,
+            [],
+            ["Deny"],
+            "denied_by_policy",
+            {},
+            {"Unknown": {"reason": "x"}},
+            {"Deny": "not-an-object"},
+            {7: {"reason": "non-string tag"}},
+        ],
+    )
+    def test_unrecognised_verdicts_fail_closed_to_deny(self, raw):
+        """Anything not positively identified must be DENY, never ALLOW."""
+        r = EvaluationResult.from_dict({"verdict": raw})
+        assert r.verdict == Verdict.DENY
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            {"Allow": {}, "Deny": {"reason": "x"}},
+            {"Deny": {"reason": "x"}, "Allow": {}},
+            {"Allow": {}, "RequireApproval": {"reason": "x"}},
+            {"Allow": {}, "Junk": {}},
+        ],
+    )
+    def test_ambiguous_multi_tag_verdict_fails_closed(self, raw):
+        """A verdict object with more than one key must never resolve to Allow.
+
+        An externally tagged enum carries exactly one key, so a server cannot
+        legitimately send two. A client that picks a winner lets a hostile or
+        compromised server smuggle an Allow past the enforcement point, and
+        whichever key wins would come down to dict ordering. Order is varied
+        across these cases precisely so an order-dependent implementation cannot
+        pass.
+        """
+        assert EvaluationResult.from_dict({"verdict": raw}).verdict == Verdict.DENY
+
+    def test_deny_payload_without_reason_is_still_deny(self):
+        r = EvaluationResult.from_dict({"verdict": {"Deny": {}}})
+        assert r.verdict == Verdict.DENY
+        assert r.reason is None
+
+    def test_missing_verdict_key_is_deny(self):
+        assert EvaluationResult.from_dict({}).verdict == Verdict.DENY

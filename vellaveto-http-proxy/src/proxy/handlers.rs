@@ -1385,6 +1385,32 @@ pub async fn handle_mcp_post(
 
             let mut action = extractor::extract_action(&tool_name, &arguments);
 
+            // Shadow-agent and deputy checks ([shadow_agent], [deputy]), as on stdio.
+            if super::helpers::check_agent_identity(
+                &state,
+                &session_id,
+                &msg,
+                &tool_name,
+                &action,
+                "http",
+            )
+            .await
+            .is_err()
+            {
+                let error_response = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32001,
+                        "message": "Request blocked: security policy violation",
+                    }
+                });
+                return attach_session_header(
+                    (StatusCode::OK, Json(error_response)).into_response(),
+                    &session_id,
+                );
+            }
+
             // =========================================================
             // Phase 3.1: Circuit Breaker Check (OWASP ASI08)
             // =========================================================
@@ -2261,6 +2287,40 @@ pub async fn handle_mcp_post(
                     // tool context even when upstream omits result._meta.tool.
                     track_pending_tool_call(&state.sessions, &session_id, &id, &tool_name);
 
+                    // SECURITY: record the allowed call before forwarding it, as the
+                    // stdio relay (FIND-R52-009), WebSocket and gRPC already do. This
+                    // path wrote no audit entry for an allowed tools/call, so the HTTP
+                    // proxy's audit trail held its denials but not what it let through
+                    // -- found by comparing upstream executions against audit decisions.
+                    let mut allow_details = json!({
+                        "source": "http_proxy",
+                        "transport": "http",
+                        "tool": tool_name,
+                    });
+                    if let Some(ref approval_id) = matched_approval_id {
+                        allow_details["approval_id"] = json!(approval_id);
+                    }
+                    if let Err(e) = state
+                        .audit
+                        .log_entry_with_acis(
+                            &action,
+                            &Verdict::Allow,
+                            build_audit_context_with_chain(
+                                &session_id,
+                                allow_details,
+                                &oauth_claims,
+                                &full_call_chain,
+                            ),
+                            acis_envelope.clone(),
+                        )
+                        .await
+                    {
+                        tracing::warn!("Failed to audit allowed tool call: {}", e);
+                        if let Some(deny) = audit_strict_deny(&state, msg.get("id"), &session_id) {
+                            return deny;
+                        }
+                    }
+
                     // Phase 29: Cross-transport smart fallback path.
                     // When enabled and transport_health is available, try
                     // each transport in priority order before giving up.
@@ -2391,6 +2451,21 @@ pub async fn handle_mcp_post(
                                         // attacker who controls a fallback transport can exfiltrate
                                         // secrets or inject prompts undetected.
                                         let response_bytes = result.response;
+                                        if let Some(tool) =
+                                            super::call_chain::take_tracked_tool_call(
+                                                &state.sessions,
+                                                &session_id,
+                                                Some(&id),
+                                            )
+                                        {
+                                            let failed =
+                                                serde_json::from_slice::<Value>(&response_bytes)
+                                                    .map(|v| v.get("error").is_some())
+                                                    .unwrap_or(true);
+                                            super::helpers::record_circuit_outcome(
+                                                &state, &tool, failed,
+                                            );
+                                        }
                                         if let Ok(response_json) =
                                             serde_json::from_slice::<Value>(&response_bytes)
                                         {
@@ -2606,7 +2681,30 @@ pub async fn handle_mcp_post(
                                         return attach_trace_header(response, trace);
                                     }
                                     Err(e) => {
-                                        // All transports failed — fail-closed.
+                                        // All transports failed, or one failed after the
+                                        // request may have reached the upstream -- fail-closed.
+                                        // The second case is reported separately: the call may
+                                        // have executed, so it needs reconciling, not a retry.
+                                        let outcome_unknown = matches!(
+                                            e,
+                                            super::smart_fallback::SmartFallbackError::OutcomeUnknown { .. }
+                                        );
+                                        let fallback_event = if outcome_unknown {
+                                            "cross_transport_outcome_unknown"
+                                        } else {
+                                            "cross_transport_fallback_failed"
+                                        };
+                                        if let Some(tool) =
+                                            super::call_chain::take_tracked_tool_call(
+                                                &state.sessions,
+                                                &session_id,
+                                                Some(&id),
+                                            )
+                                        {
+                                            super::helpers::record_circuit_outcome(
+                                                &state, &tool, true,
+                                            );
+                                        }
                                         if let Some(ref gw) = state.gateway {
                                             if let Some(ref decision) = gateway_decision {
                                                 gw.record_failure(&decision.backend_id);
@@ -2618,12 +2716,16 @@ pub async fn handle_mcp_post(
                                             e,
                                         );
                                         let fallback_fail_verdict = Verdict::Deny {
-                                            reason: format!("all transports failed: {e}"),
+                                            reason: if outcome_unknown {
+                                                format!("upstream outcome unknown: {e}")
+                                            } else {
+                                                format!("all transports failed: {e}")
+                                            },
                                         };
                                         let fallback_fail_security_context =
                                             transport_failure_security_context(
                                                 &action,
-                                                "cross_transport_fallback_failed",
+                                                fallback_event,
                                             );
                                         let envelope =
                                             build_secondary_acis_envelope_with_security_context(
@@ -2642,7 +2744,7 @@ pub async fn handle_mcp_post(
                                                 &action,
                                                 &fallback_fail_verdict,
                                                 json!({
-                                                    "event": "cross_transport_fallback_failed",
+                                                    "event": fallback_event,
                                                     "tool": tool_name,
                                                 }),
                                                 envelope,
@@ -2655,7 +2757,11 @@ pub async fn handle_mcp_post(
                                             make_jsonrpc_error(
                                                 msg.get("id"),
                                                 -32000,
-                                                "Upstream unavailable",
+                                                if outcome_unknown {
+                                                    "Upstream outcome unknown; the call was not retried"
+                                                } else {
+                                                    "Upstream unavailable"
+                                                },
                                             ),
                                             &session_id,
                                         );
@@ -2703,6 +2809,19 @@ pub async fn handle_mcp_post(
                         )
                         .await
                     };
+
+                    // A reply the upstream path parsed has already recorded its
+                    // outcome and consumed the tracked call; anything still tracked
+                    // after a non-success status never produced a usable reply.
+                    if !response.status().is_success() {
+                        if let Some(tool) = super::call_chain::take_tracked_tool_call(
+                            &state.sessions,
+                            &session_id,
+                            Some(&id),
+                        ) {
+                            super::helpers::record_circuit_outcome(&state, &tool, true);
+                        }
+                    }
 
                     // Phase 20: Record backend health from response
                     if let Some(ref gw) = state.gateway {
@@ -3099,11 +3218,40 @@ pub async fn handle_mcp_post(
                 resolve_domains(&mut action).await;
             }
 
+            // Shadow-agent and deputy checks, as on stdio (deputy tool "resources/read").
+            if super::helpers::check_agent_identity(
+                &state,
+                &session_id,
+                &msg,
+                "resources/read",
+                &action,
+                "http",
+            )
+            .await
+            .is_err()
+            {
+                let error_response = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32001,
+                        "message": "Request blocked: security policy violation",
+                    }
+                });
+                return attach_session_header(
+                    (StatusCode::OK, Json(error_response)).into_response(),
+                    &session_id,
+                );
+            }
+
             // SECURITY (FIND-R112-004): Circuit breaker check for resource reads.
             // Mirror ToolCall circuit breaker pattern to prevent resource reads from
             // hammering a failing upstream server.
             if let Some(ref circuit_breaker) = state.circuit_breaker {
-                if let Err(reason) = circuit_breaker.can_proceed(uri.as_str()) {
+                // Keyed as stdio keys it, so recorded outcomes reach this check.
+                if let Err(reason) =
+                    circuit_breaker.can_proceed(super::helpers::RESOURCES_READ_BREAKER_KEY)
+                {
                     tracing::warn!(
                         "SECURITY: Circuit breaker open for resource '{}' in session {}: {}",
                         uri,
@@ -3497,6 +3645,32 @@ pub async fn handle_mcp_post(
                         );
                     }
 
+                    // SECURITY: record the allowed read before forwarding it, as the
+                    // stdio relay, WebSocket and gRPC do; see the tools/call branch.
+                    let mut allow_details = json!({
+                        "source": "http_proxy",
+                        "transport": "http",
+                        "uri": uri,
+                    });
+                    if let Some(ref approval_id) = matched_approval_id {
+                        allow_details["approval_id"] = json!(approval_id);
+                    }
+                    if let Err(e) = state
+                        .audit
+                        .log_entry_with_acis(
+                            &action,
+                            &Verdict::Allow,
+                            build_audit_context(&session_id, allow_details, &oauth_claims),
+                            acis_envelope.clone(),
+                        )
+                        .await
+                    {
+                        tracing::warn!("Failed to audit allowed resource read: {}", e);
+                        if let Some(deny) = audit_strict_deny(&state, msg.get("id"), &session_id) {
+                            return deny;
+                        }
+                    }
+
                     // Canonicalize if configured (KL2 TOCTOU fix)
                     let forward_body = match canonicalize_body(&state, &msg, body) {
                         Some(b) => b,
@@ -3508,6 +3682,18 @@ pub async fn handle_mcp_post(
                             )
                         }
                     };
+                    // Track the read so the reply's outcome reaches the breaker.
+                    let resource_read_id = msg.get("id").cloned();
+                    if state.circuit_breaker.is_some() {
+                        if let Some(ref id) = resource_read_id {
+                            track_pending_tool_call(
+                                &state.sessions,
+                                &session_id,
+                                id,
+                                super::helpers::RESOURCES_READ_BREAKER_KEY,
+                            );
+                        }
+                    }
                     let (up_tp, up_ts) =
                         trace_propagation::build_upstream_headers(&vellaveto_trace_ctx, "allow");
                     let response = forward_to_upstream(
@@ -3522,6 +3708,18 @@ pub async fn handle_mcp_post(
                         .with_client_padding(client_accepts_padding),
                     )
                     .await;
+                    // A reply the upstream path parsed has already recorded its
+                    // outcome; anything still tracked after a non-success status
+                    // never produced a usable reply.
+                    if !response.status().is_success() {
+                        if let Some(tool) = super::call_chain::take_tracked_tool_call(
+                            &state.sessions,
+                            &session_id,
+                            resource_read_id.as_ref(),
+                        ) {
+                            super::helpers::record_circuit_outcome(&state, &tool, true);
+                        }
+                    }
                     let response = attach_session_header(response, &session_id);
                     attach_trace_header(response, trace)
                 }
@@ -3643,6 +3841,25 @@ pub async fn handle_mcp_post(
             };
             match sampling_verdict {
                 vellaveto_mcp::elicitation::SamplingVerdict::Allow => {
+                    // [sampling_detection]: model allowlist, prompt length, rate
+                    // and content, as on stdio. Audited inside the helper.
+                    if super::helpers::check_sampling_detector(&state, &session_id, &msg, "http")
+                        .await
+                        .is_err()
+                    {
+                        let response = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32001,
+                                "message": "sampling/createMessage blocked by policy"
+                            }
+                        });
+                        return attach_session_header(
+                            (StatusCode::OK, Json(response)).into_response(),
+                            &session_id,
+                        );
+                    }
                     // SECURITY (R21-PROXY-2): Use canonicalize_body() consistently
                     // (fail-closed). Previous inline fallback to body.clone() reopened
                     // the TOCTOU gap that canonicalization is designed to close.

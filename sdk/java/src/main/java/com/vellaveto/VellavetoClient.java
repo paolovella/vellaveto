@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.StringJoiner;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
 
 /**
@@ -42,6 +43,20 @@ import java.util.logging.Logger;
 public class VellavetoClient implements AutoCloseable {
 
     private static final Logger LOG = Logger.getLogger(VellavetoClient.class.getName());
+
+    /** One deprecation warning per process, the same cadence as the other SDKs. */
+    static final AtomicBoolean WARNED_UNSENT_CONTEXT_FIELDS = new AtomicBoolean(false);
+
+    /** Logs once when a caller set an EvaluationContext field that is not sent. */
+    static void warnUnsentContextFields(EvaluationContext context) {
+        if (context == null) return;
+        List<String> unsent = context.unsentFields();
+        if (!unsent.isEmpty() && WARNED_UNSENT_CONTEXT_FIELDS.compareAndSet(false, true)) {
+            LOG.warning("[vellaveto] EvaluationContext field(s) " + String.join(", ", unsent)
+                    + " are not sent: the Vellaveto server is stateless and refuses them. "
+                    + "They are deprecated and will be removed in a future major version.");
+        }
+    }
 
     /** Maximum response body size (10 MB). */
     static final long MAX_RESPONSE_BODY_SIZE = 10L * 1024 * 1024;
@@ -132,6 +147,7 @@ public class VellavetoClient implements AutoCloseable {
         validateParametersSize(action.getParameters());
         if (context != null) {
             context.validate();
+            warnUnsentContextFields(context);
         }
 
         Map<String, Object> body = new HashMap<>();
@@ -207,15 +223,24 @@ public class VellavetoClient implements AutoCloseable {
     public Map<String, Object> simulate(Action action, EvaluationContext context) throws VellavetoException {
         action.validate();
         validateParametersSize(action.getParameters());
-        if (context != null) context.validate();
+        if (context != null) {
+            context.validate();
+            warnUnsentContextFields(context);
+        }
         Map<String, Object> body = new HashMap<>();
         body.put("action", action);
         if (context != null) body.put("context", context);
         return doJsonPost("/api/simulator/evaluate", body, new TypeReference<Map<String, Object>>() {});
     }
 
-    /** Evaluates multiple actions in a single request. */
-    public Map<String, Object> batchEvaluate(List<Action> actions, Map<String, Object> policyConfig)
+    /**
+     * Evaluates multiple actions in a single request.
+     *
+     * @param policyConfig optional TOML policy text to evaluate against instead of the
+     *     server's loaded policies, or {@code null} to use the server's. This used to be a
+     *     map, which the server refuses with 422: it accepts only TOML text.
+     */
+    public Map<String, Object> batchEvaluate(List<Action> actions, String policyConfig)
             throws VellavetoException {
         for (int i = 0; i < actions.size(); i++) {
             actions.get(i).validate();
@@ -227,17 +252,29 @@ public class VellavetoClient implements AutoCloseable {
         return doJsonPost("/api/simulator/batch", body, new TypeReference<Map<String, Object>>() {});
     }
 
-    /** Validates a policy configuration without loading it. */
-    public Map<String, Object> validateConfig(Map<String, Object> config, boolean strict) throws VellavetoException {
+    /**
+     * Validates a policy configuration, given as TOML text, without loading it.
+     *
+     * <p>This used to take a map, which the server refuses with 422 because it accepts only
+     * TOML text, so it could not succeed against any server.
+     */
+    public Map<String, Object> validateConfig(String config, boolean strict) throws VellavetoException {
+        Objects.requireNonNull(config, "config");
         Map<String, Object> body = new HashMap<>();
         body.put("config", config);
         if (strict) body.put("strict", true);
         return doJsonPost("/api/simulator/validate", body, new TypeReference<Map<String, Object>>() {});
     }
 
-    /** Compares two policy configurations. */
-    public Map<String, Object> diffConfigs(Map<String, Object> before, Map<String, Object> after)
+    /**
+     * Compares two policy configurations given as TOML text.
+     *
+     * <p>This used to take maps, which the server refuses with 422; see {@link #validateConfig}.
+     */
+    public Map<String, Object> diffConfigs(String before, String after)
             throws VellavetoException {
+        Objects.requireNonNull(before, "before");
+        Objects.requireNonNull(after, "after");
         Map<String, Object> body = new HashMap<>();
         body.put("before", before);
         body.put("after", after);
@@ -248,9 +285,32 @@ public class VellavetoClient implements AutoCloseable {
     // Approval Management
     // ═══════════════════════════════════════════════════════════════════════
 
-    /** Returns all pending approval requests. */
+    /**
+     * Returns all pending approval requests.
+     *
+     * <p>The server wraps the list as {@code {"approvals": [...], "count", "total",
+     * "truncated"}}. Decoding that straight into a list threw on every call, so this method
+     * had never returned a result from a real server. A bare list is still accepted; any
+     * other shape throws rather than returning an empty list.
+     */
     public List<Map<String, Object>> listPendingApprovals() throws VellavetoException {
-        return doJsonGet("/api/approvals/pending", new TypeReference<List<Map<String, Object>>>() {});
+        JsonNode raw = doJsonGet("/api/approvals/pending", new TypeReference<JsonNode>() {});
+        return pendingApprovalsFromResponse(raw);
+    }
+
+    List<Map<String, Object>> pendingApprovalsFromResponse(JsonNode raw) throws VellavetoException {
+        JsonNode list = raw;
+        if (raw != null && raw.isObject()) {
+            list = raw.get("approvals");
+        }
+        if (list == null || !list.isArray()) {
+            throw new VellavetoException("vellaveto: decode pending approvals: response has no approvals list");
+        }
+        try {
+            return mapper.convertValue(list, new TypeReference<List<Map<String, Object>>>() {});
+        } catch (IllegalArgumentException e) {
+            throw new VellavetoException("vellaveto: decode pending approvals: " + e.getMessage());
+        }
     }
 
     /** Approves a pending approval by ID. */
@@ -749,9 +809,14 @@ public class VellavetoClient implements AutoCloseable {
         if (verdictNode != null && verdictNode.isTextual()) {
             verdict = Verdict.fromString(verdictNode.asText());
         } else if (verdictNode != null && verdictNode.isObject()) {
-            var fields = verdictNode.fields();
-            if (fields.hasNext()) {
-                var entry = fields.next();
+            // An externally tagged enum carries EXACTLY one key, so more than
+            // one is something the server cannot produce and is refused rather
+            // than resolved. This used to take the first Jackson field, which
+            // follows document order, so {"Allow": {}, "Deny": {...}} resolved
+            // to Allow and let a hostile or compromised server smuggle an Allow
+            // past the enforcement point.
+            if (verdictNode.size() == 1) {
+                var entry = verdictNode.fields().next();
                 verdict = Verdict.fromString(entry.getKey());
                 JsonNode inner = entry.getValue();
                 if (inner.has("reason")) {

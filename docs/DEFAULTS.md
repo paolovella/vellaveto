@@ -48,7 +48,7 @@ explicit opt-in. Silent insecurity is a bug.
 |---------|---------|-----------|
 | Redaction level | **`KeysAndPatterns`** | Redacts sensitive key names AND value patterns (API keys, PII). |
 | Hash chain | **Enabled** | SHA-256 linking of every audit entry. Cannot be disabled. |
-| Ed25519 checkpoints | **Disabled** | Requires signing key configuration. Enable in production. |
+| Ed25519 checkpoints | **Every 300 s and on shutdown** | All four binaries. Persistent key from `VELLAVETO_SIGNING_KEY` or a `0600` key file beside the log. Pin `VELLAVETO_TRUSTED_KEY` when verifying. |
 | Log rotation threshold | **100 MB** | Rotates at 100 MB. Configurable via `audit.max_size_bytes`. |
 | Approval TTL | **1 hour** (3,600s) | Pending approvals expire. Prevents stale approval accumulation. |
 | Max pending approvals | **10,000** | Caps memory usage for approval queue. |

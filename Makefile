@@ -129,6 +129,7 @@ formal: formal-trusted-assumptions formal-proof-completions formal-tla formal-al
 
 .PHONY: formal-local
 formal-local: ## Run storage-light local formal coverage checks
+	bash formal/tools/check-parity-trigger-coverage.sh
 	bash formal/tools/check-formal-trusted-assumptions.sh
 	bash formal/tools/check-proof-completion-markers.sh
 	bash formal/tools/check-verus-parity.sh
@@ -138,6 +139,27 @@ formal-local: ## Run storage-light local formal coverage checks
 .PHONY: formal-e2e-coverage
 formal-e2e-coverage: ## Verify local end-to-end formal coverage anchors
 	bash formal/tools/check-formal-e2e-coverage.sh
+
+.PHONY: formal-parity-triggers
+formal-parity-triggers: ## Verify the parity guards can run on the code they guard
+	bash formal/tools/check-parity-trigger-coverage.sh
+
+# The mutation self-test for the guards themselves. Deliberately NOT part of
+# `formal`: it breaks the tree one way per case in temp copies and rebuilds
+# crates for the differential cases, so a cold run is tens of minutes, not
+# seconds (~33 on four cores, measured). CI runs it in its own workflow,
+# formal-guard-selftest.yml, on changes under formal/tools/ and weekly.
+.PHONY: formal-guard-selftest
+formal-guard-selftest: ## Prove each formal guard still fails on the drift it claims to catch
+	bash formal/tools/guard-selftest.sh
+
+# Convenience wrapper, NOT an extra gate: the differential tests it runs are the
+# `verus_spec_differential` modules, which are #[cfg(test)] inside the production
+# crates and so already run under `cargo test --workspace` in ci.yml. This target
+# just runs that subset on its own.
+.PHONY: formal-differential
+formal-differential: ## Run only the Verus-spec differential tests
+	bash formal/tools/check-differential-parity.sh
 
 .PHONY: verify-all
 verify-all: formal ## Run the full local formal verification mesh

@@ -52,6 +52,7 @@ impl ClusterBackend for UnhealthyClusterBackend {
         _session_id: Option<String>,
         _action_fingerprint: Option<String>,
         _containment_context: Option<ApprovalContainmentContext>,
+        _policy_digest: Option<String>,
     ) -> Result<String, ClusterError> {
         Err(ClusterError::Connection(
             "mock backend unavailable".to_string(),
@@ -79,6 +80,7 @@ impl ClusterBackend for UnhealthyClusterBackend {
         _id: &str,
         _session_id: Option<&str>,
         _action_fingerprint: Option<&str>,
+        _current_policy_digest: &str,
     ) -> Result<bool, ClusterError> {
         Err(ClusterError::Connection(
             "mock backend unavailable".to_string(),

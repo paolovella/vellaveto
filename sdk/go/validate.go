@@ -4,7 +4,49 @@ package vellaveto
 import (
 	"encoding/json"
 	"fmt"
+	"log"
+	"strings"
+	"sync"
 )
+
+// unsentContextWarnOnce limits the deprecation warning to one log line per
+// process, the same cadence Python's default warning filter gives that SDK.
+var unsentContextWarnOnce sync.Once
+
+// unsentContextFields reports which deprecated context fields a caller set.
+// They are tagged json:"-", so none of them reaches the wire.
+func unsentContextFields(ec *EvaluationContext) []string {
+	if ec == nil {
+		return nil
+	}
+	var set []string
+	if ec.SessionID != "" {
+		set = append(set, "SessionID")
+	}
+	if len(ec.CallChain) > 0 {
+		set = append(set, "CallChain")
+	}
+	if len(ec.Metadata) > 0 {
+		set = append(set, "Metadata")
+	}
+	return set
+}
+
+// warnUnsentContextFields logs once when a caller set a field that is no
+// longer sent. These fields used to be serialized, and the server's
+// EvaluationContext is deny_unknown_fields, so any request that set one was
+// rejected with 422 -- the caller deserves to know the value now goes nowhere.
+func warnUnsentContextFields(ec *EvaluationContext) {
+	set := unsentContextFields(ec)
+	if len(set) == 0 {
+		return
+	}
+	unsentContextWarnOnce.Do(func() {
+		log.Printf("[vellaveto] WARNING: EvaluationContext field(s) %s are not sent: "+
+			"the Vellaveto server is stateless and refuses them. They are deprecated "+
+			"and will be removed in a future major version.", strings.Join(set, ", "))
+	})
+}
 
 // maxParametersJSONSize is the maximum serialized size of Parameters (512KB).
 // SECURITY (FIND-R101-004): Prevents sending oversized payloads that approach

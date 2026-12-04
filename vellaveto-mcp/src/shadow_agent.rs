@@ -43,6 +43,24 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use vellaveto_types::{AgentFingerprint, TrustLevel};
 
+/// Does `actual` match every component `registered` names?
+///
+/// A registration that names no component at all matches only an equally
+/// empty fingerprint, as exact equality did.
+fn fingerprint_satisfies(registered: &AgentFingerprint, actual: &AgentFingerprint) -> bool {
+    if !registered.is_populated() {
+        return registered == actual;
+    }
+    let component_ok = |want: &Option<String>, got: &Option<String>| match want {
+        Some(w) => got.as_deref() == Some(w.as_str()),
+        None => true,
+    };
+    component_ok(&registered.jwt_sub, &actual.jwt_sub)
+        && component_ok(&registered.jwt_iss, &actual.jwt_iss)
+        && component_ok(&registered.client_id, &actual.client_id)
+        && component_ok(&registered.ip_hash, &actual.ip_hash)
+}
+
 /// Alert severity levels for shadow agent detection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertSeverity {
@@ -146,6 +164,28 @@ impl ShadowAgentDetector {
             fingerprint_index: RwLock::new(HashMap::new()),
             max_agents,
         }
+    }
+
+    /// Build a detector seeded with `[[shadow_agent.known_agents]]`.
+    ///
+    /// Without registrations the detector passes every request (an unknown
+    /// identity is not a shadow), and the only other way to register agents is
+    /// the server's API, which the proxies do not share. Config seeding is what
+    /// lets the proxies' checks fire.
+    pub fn from_config(config: &vellaveto_config::ShadowAgentConfig) -> Self {
+        let detector = Self::new(config.max_known_agents);
+        for agent in &config.known_agents {
+            detector.register_agent(
+                AgentFingerprint {
+                    jwt_sub: agent.jwt_sub.clone(),
+                    jwt_iss: agent.jwt_iss.clone(),
+                    client_id: agent.client_id.clone(),
+                    ip_hash: None,
+                },
+                &agent.id,
+            );
+        }
+        detector
     }
 
     /// Create a shareable reference to this detector.
@@ -279,9 +319,11 @@ impl ShadowAgentDetector {
             None => return Ok(()), // Unknown identity, not a shadow attack
         };
 
-        // Check if fingerprints match
-        if &known_record.fingerprint == fingerprint {
-            return Ok(()); // Same fingerprint, legitimate
+        // A registration constrains the components it names; components it
+        // leaves out are not compared. (Exact equality made a config entry
+        // reproduce every component a transport happens to extract.)
+        if fingerprint_satisfies(&known_record.fingerprint, fingerprint) {
+            return Ok(());
         }
 
         // Fingerprint mismatch - shadow agent detected
@@ -567,5 +609,59 @@ mod tests {
         // This should evict the oldest
         detector.register_agent(fp3, "agent-3");
         assert_eq!(detector.known_count(), 2);
+    }
+
+    // ── Config seeding and per-component matching ──
+
+    fn fp(sub: Option<&str>, iss: Option<&str>, client: Option<&str>) -> AgentFingerprint {
+        AgentFingerprint {
+            jwt_sub: sub.map(str::to_string),
+            jwt_iss: iss.map(str::to_string),
+            client_id: client.map(str::to_string),
+            ip_hash: None,
+        }
+    }
+
+    #[test]
+    fn test_detect_shadow_compares_only_registered_components() {
+        let detector = ShadowAgentDetector::new(10);
+        detector.register_agent(fp(Some("svc-billing"), None, None), "billing");
+        // Extra components the registration does not name are not compared.
+        assert!(detector
+            .detect_shadow(
+                "billing",
+                &fp(Some("svc-billing"), Some("any-iss"), Some("c"))
+            )
+            .is_ok());
+        // A named component that differs is a shadow.
+        assert!(detector
+            .detect_shadow("billing", &fp(Some("someone-else"), None, None))
+            .is_err());
+        // So is a named component that is missing.
+        assert!(detector
+            .detect_shadow("billing", &fp(None, Some("any-iss"), None))
+            .is_err());
+    }
+
+    #[test]
+    fn test_from_config_registers_known_agents() {
+        let config = vellaveto_config::ShadowAgentConfig {
+            enabled: true,
+            known_agents: vec![vellaveto_config::KnownAgentConfig {
+                id: "billing".to_string(),
+                jwt_sub: Some("svc-billing".to_string()),
+                jwt_iss: None,
+                client_id: None,
+            }],
+            ..vellaveto_config::ShadowAgentConfig::default()
+        };
+        let detector = ShadowAgentDetector::from_config(&config);
+        assert_eq!(detector.known_count(), 1);
+        assert!(detector
+            .detect_shadow("billing", &fp(Some("impostor"), None, None))
+            .is_err());
+        assert!(detector
+            .detect_shadow("billing", &fp(Some("svc-billing"), None, None))
+            .is_ok());
     }
 }

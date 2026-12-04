@@ -258,8 +258,12 @@ require_message_signing = true
 **Risk:** Medium
 
 **Vellaveto Mitigations (enforced at runtime):**
-- Shadow agent detection via fingerprinting
-- Trust level enforcement
+- Shadow agent detection via fingerprinting, against agents declared in
+  `[[shadow_agent.known_agents]]`. Without entries it never fires. Without OAuth the
+  fingerprint is self-reported (`_meta`), so it catches only a naive impostor; with OAuth
+  on the HTTP proxy, the authenticated subject is compared
+- Trust level enforcement. **Not enforced:** `shadow_agent.min_trust_level` is validated
+  but nothing reads it
 - A2A protocol security with message classification and Agent Card validation
 - DID:PLC identity binding with verification tiers
 - Accountability attestations with constant-time key comparison
@@ -302,7 +306,7 @@ Replay protection is not uniform across the codebase. Where it matters:
 
 | Surface | Replay defence |
 |---|---|
-| **Approvals** | Single-use. A successful allow transitions the approval to `Consumed`; reuse fails closed, with session and action-fingerprint binding. |
+| **Approvals** | Single-use. A successful allow transitions the approval to `Consumed`; reuse fails closed, with session and action-fingerprint binding. An approval records the digest of the policy set it was requested under and is refused once the policies change. |
 | **DPoP (HTTP proxy)** | Full RFC 9449: `jti` cache keyed with `ath` when token binding is present, plus `iat` skew and exp/nbf checks. This is the working implementation — the `DpopVerifier` in `vellaveto-server` fails closed pending JOSE verification and is not wired into any route, and the NHI DPoP path performs protocol-level checks only, without signature verification or an `iat` check. |
 | **SAML assertions** | Assertion-ID deduplication cache, 1-hour TTL, 100k capacity. Note that `InResponseTo` validation is only reachable for SP-initiated flows, which are not implemented — only IdP-initiated SSO works, and replay defence there rests on the assertion-ID cache. |
 | **MCP task resume** | Nonce cache with **FIFO eviction at a count cap**. An attacker who emits `max_nonces` fresh nonces evicts older entries and can then replay one. Tracked as DOC-CRED-6. |
@@ -488,6 +492,49 @@ Failing tool causes downstream failures
 - Per-IP and per-principal limits
 - Circuit breaker pattern
 - Request timeout enforcement
+
+### Duplicate Execution
+
+**Threat:** One allowed or approved call executes more than once. An approval is
+consumed once, but if the proxy re-sends the call after the upstream acted, the
+effect -- a refund, a deletion, a deployment -- happens twice on one decision.
+A slow or failing upstream is enough to trigger it; no attacker is needed.
+
+**Vellaveto Defense:**
+- The proxy forwards each call at most once. Cross-transport fallback moves to
+  another transport only when the failed attempt provably sent nothing
+  (connection refused, DNS/TLS failure, spawn failure). After a send, a timeout
+  or 5xx ends the call with an unknown outcome, audited as
+  `cross_transport_outcome_unknown`, and it is never re-sent.
+- Every allowed `tools/call` and `resources/read` is audited before it is
+  forwarded, on every transport, so each execution can be matched to a decision.
+
+**Evidence:** cross-checked end to end on all four transports. Each test sends
+allowed, denied and unknown tool calls, a reused JSON-RPC id and a resource
+read, then checks the upstream's own record of what ran against the audit log:
+every execution must match exactly one Allow, no denied call may run, and no
+call may run twice.
+
+| Transport | Test |
+|---|---|
+| HTTP | `every_upstream_execution_is_backed_by_exactly_one_allow_{default_path,cross_transport_fallback}` in `vellaveto-http-proxy/tests/proxy_integration.rs` |
+| WebSocket | `every_upstream_execution_is_backed_by_exactly_one_allow_websocket`, same file |
+| gRPC | `test_grpc_every_upstream_execution_is_backed_by_exactly_one_allow` in `vellaveto-http-proxy/src/proxy/grpc/tests.rs` (`--features grpc`) |
+| stdio | `every_child_execution_is_backed_by_exactly_one_allow_stdio` in `vellaveto-proxy/tests/execution_cross_check.rs`, which runs the real binary in front of a recording child |
+
+Each is shown failing when its transport's allow record is replaced by a
+Deny. The HTTP fallback variant runs against an upstream that acts and answers
+late; the `at_most_once_tests` modules in `smart_fallback.rs` and `fallback.rs`
+cover each fallback failure mode.
+
+**Not covered:** the upstream itself. At-most-once holds only up to the proxy:
+a client that retries after an unknown outcome, or an upstream that applies a
+call twice, is outside what the proxy can prevent. Idempotency keys passed to
+the upstream are not implemented. The cross-check covers `tools/call` and
+`resources/read`, not tasks or extension methods.
+
+*Found by comparing Vellaveto against Ullr-AI, whose guarantee G7 is that each
+approval produces at most one effective execution.*
 
 ---
 

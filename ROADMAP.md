@@ -15,7 +15,8 @@ This document records a lot of completed work, so read this first: the live list
 is **missing** is [Roadmap](README.md#roadmap) in the README. The headline gaps are the
 ~30 detection modules that run in advisory mode rather than blocking, the absence of any
 third-party security audit, 650 `cargo-vet` exemptions against an empty `audits.toml`,
-and Phase 3 (multi-agent containment), which has not started.
+shadow-agent and deputy checks covering only `tools/call` and `resources/read` on the HTTP
+proxy's transports (stdio covers six paths), and Phase 3 (multi-agent containment), which has not started.
 
 ---
 
@@ -392,7 +393,7 @@ Before opening large new tracks, the current dirty worktree should be reduced in
 - Task creator access enforcement: `require_task_creator_match` shipped in Phase 1
 - Extension registry enforcement: wired into relay in Phase 1
 - EU AI Act Art 50 transparency marking wired into relay
-- Tool drift blocking (`governance.block_tool_drift`) wired
+- Tool drift blocking (`governance.block_tool_drift`) wired — on stdio only until the HTTP proxy parity fix (HTTP/WS/gRPC/SSE), recorded in the CHANGELOG
 - ETDI signature verification + version pins + attestation chains wired
 - Manifest/rug-pull detection wired
 - 30 security modules activated from dead code sweep (all advisory mode)
@@ -739,6 +740,16 @@ Every phase above carries explicit regression and proof work. The platform shoul
 - Add proofs and executable checks for counterfactual escalation gates and semantic output-contract violations
 - Add an MCP attacker model for prompt injection that treats structural channel isolation and mediation guarantees as proof assumptions
 - Keep operator and audit surfaces aligned with new verdict types, quarantine paths, and containment transitions
+- Extend the SDK live-server contract to the rest of the API. `sdk-live-contract.yml` now runs
+  all four SDKs against a server built from the same commit, on SDK and server changes, and
+  the first run of it found a third batch of wire bugs (Go/TypeScript/Java simulator, config,
+  policy-list and approval methods). It covers only what `sdk/contract/live-cases.json`
+  lists, against `examples/default.toml`. Still unchecked: resolving an approval (separation
+  of duties needs a second API principal in the test setup); every method behind a subsystem
+  that config leaves off -- discovery, projector, metering, ZK audit, federation, SOC 2 and
+  DORA evidence -- which needs a second server config in the job; and Python's missing
+  simulator methods. A one-off probe with discovery, projector, metering and SOC 2 enabled
+  found the Python and Go methods agreeing with the server, but nothing keeps them that way.
 
 ---
 

@@ -1439,6 +1439,28 @@ async fn relay_client_to_upstream(
                             }
                         }
 
+                        // Shadow-agent and deputy checks, as on stdio.
+                        if super::helpers::check_agent_identity(
+                            &state,
+                            &session_id,
+                            &parsed,
+                            tool_name,
+                            &action,
+                            "websocket",
+                        )
+                        .await
+                        .is_err()
+                        {
+                            let error = make_ws_error_response(
+                                Some(id),
+                                -32001,
+                                "Request blocked: security policy violation",
+                            );
+                            let mut sink = client_sink.lock().await;
+                            let _ = sink.send(Message::Text(error.into())).await;
+                            continue;
+                        }
+
                         // SECURITY (FIND-R46-008): Circuit breaker check.
                         // If the circuit is open for this tool, reject immediately.
                         if let Some(ref circuit_breaker) = state.circuit_breaker {
@@ -2576,11 +2598,36 @@ async fn relay_client_to_upstream(
                             }
                         }
 
+                        // Shadow-agent and deputy checks, as on stdio.
+                        if super::helpers::check_agent_identity(
+                            &state,
+                            &session_id,
+                            &parsed,
+                            "resources/read",
+                            &action,
+                            "websocket",
+                        )
+                        .await
+                        .is_err()
+                        {
+                            let error = make_ws_error_response(
+                                Some(id),
+                                -32001,
+                                "Request blocked: security policy violation",
+                            );
+                            let mut sink = client_sink.lock().await;
+                            let _ = sink.send(Message::Text(error.into())).await;
+                            continue;
+                        }
+
                         // SECURITY (FIND-R115-042): Circuit breaker check for resource reads.
                         // Parity with HTTP handler (handlers.rs:1668) — prevent resource reads
                         // from hammering a failing upstream server.
                         if let Some(ref circuit_breaker) = state.circuit_breaker {
-                            if let Err(reason) = circuit_breaker.can_proceed(uri) {
+                            // Keyed as stdio keys it, so recorded outcomes reach this check.
+                            if let Err(reason) = circuit_breaker
+                                .can_proceed(super::helpers::RESOURCES_READ_BREAKER_KEY)
+                            {
                                 tracing::warn!(
                                     "SECURITY: WS circuit breaker open for resource '{}' in session {}: {}",
                                     uri,
@@ -3011,6 +3058,15 @@ async fn relay_client_to_upstream(
                                 } else {
                                     text.to_string()
                                 };
+                                // Track the read so the reply's outcome reaches the breaker.
+                                if state.circuit_breaker.is_some() {
+                                    track_pending_tool_call(
+                                        &state.sessions,
+                                        &session_id,
+                                        id,
+                                        super::helpers::RESOURCES_READ_BREAKER_KEY,
+                                    );
+                                }
                                 if let Err(e) = send_text_to_upstream(
                                     &upstream_sink,
                                     &in_flight_client_requests,
@@ -3235,6 +3291,26 @@ async fn relay_client_to_upstream(
                         };
                         match sampling_verdict {
                             vellaveto_mcp::elicitation::SamplingVerdict::Allow => {
+                                // [sampling_detection]: model allowlist, prompt length,
+                                // rate and content, as on stdio. Audited in the helper.
+                                if super::helpers::check_sampling_detector(
+                                    &state,
+                                    &session_id,
+                                    &parsed,
+                                    "websocket",
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    let error_resp = make_ws_error_response(
+                                        Some(id),
+                                        -32001,
+                                        "sampling/createMessage blocked by policy",
+                                    );
+                                    let mut sink = client_sink.lock().await;
+                                    let _ = sink.send(Message::Text(error_resp.into())).await;
+                                    continue;
+                                }
                                 // Forward allowed sampling request
                                 // SECURITY (FIND-R48-001): Fail-closed on canonicalization failure.
                                 // Falling back to original text would create a TOCTOU gap.
@@ -5333,6 +5409,13 @@ async fn relay_upstream_to_client(
                     // Resolve tracked tool context for response-side schema checks.
                     let tracked_tool_name =
                         take_tracked_tool_call(&state.sessions, &session_id, json_val.get("id"));
+                    if let Some(ref tool) = tracked_tool_name {
+                        super::helpers::record_circuit_outcome(
+                            &state,
+                            tool,
+                            json_val.get("error").is_some(),
+                        );
+                    }
 
                     // SECURITY (FIND-R75-003): Track whether DLP or injection was detected
                     // (even in log-only mode) to gate memory_tracker.record_response().
@@ -5530,6 +5613,8 @@ async fn relay_upstream_to_client(
                                 &state.sessions,
                                 &state.audit,
                                 &state.known_tools,
+                                state.schema_lineage.as_deref(),
+                                state.governance.block_tool_drift,
                             )
                             .await;
 

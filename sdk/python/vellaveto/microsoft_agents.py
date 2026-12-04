@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 from vellaveto.client import ApprovalRequired, PolicyDenied, VellavetoClient
-from vellaveto.types import EvaluationContext, Verdict
+from vellaveto.types import EvaluationContext, Verdict, warn_unsent_context_fields
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +62,7 @@ class VellavetoAgentMiddleware:
         raise_on_deny: If True (default), raise PolicyDenied on denial.
         deny_on_error: If True (default), deny on evaluation errors.
         otel_enabled: If True, emit OpenTelemetry spans for evaluations.
-        metadata: Additional metadata for evaluation context.
+        metadata: Deprecated. Not sent: the server refuses it.
     """
 
     def __init__(
@@ -80,6 +80,9 @@ class VellavetoAgentMiddleware:
     ) -> None:
         self._client = client
         self._session_id = session_id
+        # session_id is NOT reported: it is still recorded as the
+        # vellaveto.session_id span attribute, so it is not dead input.
+        warn_unsent_context_fields(metadata=metadata)
         self._agent_id = agent_id
         self._tenant_id = tenant_id
         self._entra_token = entra_token
@@ -120,18 +123,9 @@ class VellavetoAgentMiddleware:
     def _build_context(
         self, agent_name: Optional[str] = None
     ) -> EvaluationContext:
-        meta = dict(self._metadata)
-        meta["sdk"] = "microsoft_agent_framework"
-        if agent_name:
-            meta["ms_agent_name"] = agent_name[:MAX_FIELD_LENGTH]
-        if self._entra_token:
-            meta["has_entra_token"] = "true"
         return EvaluationContext(
-            session_id=self._session_id,
             agent_id=self._agent_id,
             tenant_id=self._tenant_id,
-            call_chain=self._get_chain(),
-            metadata=meta,
         )
 
     def _extract_targets(

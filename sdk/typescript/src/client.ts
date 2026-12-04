@@ -846,7 +846,7 @@ export class VellavetoClient {
       resolved_ips: action.resolved_ips ?? [],
     };
     if (context) {
-      body.context = context;
+      body.context = toWireContext(context);
     }
     let resp: unknown;
     try {
@@ -936,14 +936,37 @@ export class VellavetoClient {
   // Policy management
   // ────────────────────────────────────────────────────
 
-  /** List loaded policies. */
+  /** List loaded policies.
+   *
+   * `policy_type` is the variant name ("Allow", "Deny", "Conditional", ...). The
+   * server sends a conditional policy's type as `{"Conditional": {...}}`, which
+   * used to be returned as-is under a `string` type.
+   */
   async listPolicies(): Promise<PolicySummary[]> {
-    return this.request<PolicySummary[]>("GET", "/api/policies");
+    const raw = await this.request<unknown>("GET", "/api/policies");
+    if (!Array.isArray(raw)) {
+      throw new VellavetoError("malformed policy list: expected an array");
+    }
+    return raw.map((p) => {
+      if (typeof p !== "object" || p === null) {
+        throw new VellavetoError("malformed policy list entry");
+      }
+      const obj = p as Record<string, unknown>;
+      return { ...obj, policy_type: variantName(obj.policy_type) } as unknown as PolicySummary;
+    });
   }
 
-  /** Trigger a policy reload from the config file. */
-  async reloadPolicies(): Promise<{ count: number }> {
-    return this.request<{ count: number }>("POST", "/api/policies/reload");
+  /** Trigger a policy reload from the config file.
+   *
+   * The server reports the policy count as `reloaded`; `count` mirrors it, and
+   * used to be `undefined` because it was read from a field the server never sends.
+   */
+  async reloadPolicies(): Promise<{ count: number; reloaded: number; status: string }> {
+    const raw = await this.request<{ reloaded: number; status: string }>(
+      "POST",
+      "/api/policies/reload"
+    );
+    return { ...raw, count: raw.reloaded };
   }
 
   // ────────────────────────────────────────────────────
@@ -964,11 +987,19 @@ export class VellavetoClient {
     if (options?.context) {
       this.validateContext(options.context);
     }
-    return this.request<SimulateResponse>("POST", "/api/simulator/evaluate", {
+    const raw = await this.request<Record<string, unknown>>("POST", "/api/simulator/evaluate", {
       action,
-      context: options?.context,
+      context: options?.context ? toWireContext(options.context) : undefined,
       policy_config: options?.policy_config,
     });
+    // The server's verdict is externally tagged ("Allow", {"Deny": {...}}); it
+    // used to be returned raw under the Verdict type, so it never equalled
+    // Verdict.Allow or Verdict.Deny.
+    return {
+      ...raw,
+      verdict: parseVerdict(raw.verdict),
+      reason: extractVerdictReason(raw.verdict),
+    } as unknown as SimulateResponse;
   }
 
   /** Batch-evaluate multiple actions.
@@ -993,10 +1024,22 @@ export class VellavetoClient {
         throw e;
       }
     }
-    return this.request<BatchResponse>("POST", "/api/simulator/batch", {
+    const raw = await this.request<BatchResponse>("POST", "/api/simulator/batch", {
       actions,
       policy_config: policyConfig,
     });
+    if (!raw || !Array.isArray(raw.results)) {
+      throw new VellavetoError("malformed batch response: no results list");
+    }
+    // Externally tagged verdicts, normalized as in simulate().
+    return {
+      ...raw,
+      results: raw.results.map((r) => ({
+        ...r,
+        verdict: parseVerdict(r.verdict),
+        reason: extractVerdictReason(r.verdict),
+      })),
+    };
   }
 
   /** Validate a policy configuration string. */
@@ -1022,9 +1065,20 @@ export class VellavetoClient {
   // Approvals
   // ────────────────────────────────────────────────────
 
-  /** List pending approvals. */
+  /** List pending approvals.
+   *
+   * The server wraps the list as `{approvals, count, total, truncated}`; this
+   * used to return that object under an `Approval[]` type. A bare list is still
+   * accepted, and any other shape throws rather than returning an empty list.
+   */
   async listPendingApprovals(): Promise<Approval[]> {
-    return this.request<Approval[]>("GET", "/api/approvals/pending");
+    const raw = await this.request<unknown>("GET", "/api/approvals/pending");
+    if (Array.isArray(raw)) return raw as Approval[];
+    if (typeof raw === "object" && raw !== null) {
+      const list = (raw as Record<string, unknown>).approvals;
+      if (Array.isArray(list)) return list as Approval[];
+    }
+    throw new VellavetoError("malformed pending approvals response: no approvals list");
   }
 
   /** Approve a pending approval by ID. */
@@ -1518,6 +1572,10 @@ export class VellavetoClient {
 function extractVerdictReason(v: unknown): string | undefined {
   if (typeof v === "object" && v !== null && !Array.isArray(v)) {
     const obj = v as Record<string, unknown>;
+    // Single key only, for the same reason parseVerdict requires it: a verdict
+    // object with two tags is refused, not resolved, so it must not surface a
+    // reason either.
+    if (Object.keys(obj).length !== 1) return undefined;
     for (const key of ["Deny", "RequireApproval"]) {
       if (key in obj && typeof obj[key] === "object" && obj[key] !== null) {
         const inner = obj[key] as Record<string, unknown>;
@@ -1574,6 +1632,47 @@ function validateApprovalId(id: string): void {
 }
 
 /** Parse a verdict string into the Verdict enum. */
+let warnedUnsentContextFields = false;
+
+/**
+ * The context the server actually accepts: `agent_id` and `tenant_id`, and only
+ * when set.
+ *
+ * `session_id`, `call_chain` and `metadata` used to be passed straight through.
+ * The server's EvaluationContext is deny_unknown_fields, so any request that
+ * set one was rejected with 422. They stay on the type for compatibility, are
+ * not sent, and setting one warns once per process.
+ */
+function toWireContext(context: EvaluationContext): Record<string, string> {
+  const unsent: string[] = [];
+  if (context.session_id) unsent.push("session_id");
+  if (context.call_chain && context.call_chain.length > 0) unsent.push("call_chain");
+  if (context.metadata && Object.keys(context.metadata).length > 0) unsent.push("metadata");
+  if (unsent.length > 0 && !warnedUnsentContextFields) {
+    warnedUnsentContextFields = true;
+    console.warn(
+      `[vellaveto] WARNING: EvaluationContext field(s) ${unsent.join(", ")} are not sent: ` +
+        "the Vellaveto server is stateless and refuses them. They are deprecated " +
+        "and will be removed in a future major version."
+    );
+  }
+  const wire: Record<string, string> = {};
+  if (context.agent_id !== undefined) wire.agent_id = context.agent_id;
+  if (context.tenant_id !== undefined) wire.tenant_id = context.tenant_id;
+  return wire;
+}
+
+/** The variant name of a serde externally tagged enum: the string itself, or the
+ * single key of an object. Anything else throws rather than guessing. */
+function variantName(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (typeof v === "object" && v !== null && !Array.isArray(v)) {
+    const keys = Object.keys(v as Record<string, unknown>);
+    if (keys.length === 1) return keys[0];
+  }
+  throw new VellavetoError("malformed policy_type: expected one variant");
+}
+
 function parseVerdict(v: unknown): Verdict {
   if (typeof v === "string") {
     const lower = v.toLowerCase();
@@ -1584,10 +1683,26 @@ function parseVerdict(v: unknown): Verdict {
     if (lower === "require_approval") return Verdict.RequireApproval;
   }
   // For object-style verdicts like { "Deny": { "reason": "..." } }
-  if (typeof v === "object" && v !== null) {
-    if ("Allow" in v) return Verdict.Allow;
-    if ("Deny" in v) return Verdict.Deny;
-    if ("RequireApproval" in v) return Verdict.RequireApproval;
+  //
+  // An externally tagged enum carries EXACTLY one key, so more than one is
+  // something the server cannot produce and is refused rather than resolved.
+  // Testing "Allow" first meant { "Allow": {}, "Deny": {...} } resolved to
+  // Allow every time, letting a hostile or compromised server smuggle an Allow
+  // past the enforcement point. The key count is checked before the tag so no
+  // ordering decides the outcome.
+  if (typeof v === "object" && v !== null && !Array.isArray(v)) {
+    const keys = Object.keys(v as Record<string, unknown>);
+    if (keys.length !== 1) return Verdict.Deny;
+    switch (keys[0]) {
+      case "Allow":
+        return Verdict.Allow;
+      case "Deny":
+        return Verdict.Deny;
+      case "RequireApproval":
+        return Verdict.RequireApproval;
+      default:
+        return Verdict.Deny;
+    }
   }
   return Verdict.Deny; // Fail-closed
 }
