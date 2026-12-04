@@ -76,11 +76,11 @@ jobs:
       - name: Check the gate's own wiring
         run: bash scripts/check-sdk-live-contract.sh
 
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-on-failure: true
 
@@ -106,7 +106,7 @@ jobs:
           cat "${RUNNER_TEMP}/server.log" >&2
           exit 1
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         with:
           python-version: "3.12"
@@ -118,7 +118,7 @@ jobs:
           pip install --require-hashes --no-deps -r requirements-dev.txt
           python -m pytest -v --tb=short tests/test_live_server.py
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         with:
           go-version: "1.23"
@@ -128,7 +128,7 @@ jobs:
         working-directory: sdk/go
         run: go test -count=1 -v -run TestLive ./
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         with:
           node-version: "22"
@@ -140,7 +140,7 @@ jobs:
           npm ci --ignore-scripts
           npx jest tests/live.test.ts
 
-      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         with:
           distribution: temurin
