@@ -138,7 +138,7 @@ version = "0.6.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.ark-crypto-primitives]]
-version = "0.6.0"
+version = "0.6.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.ark-crypto-primitives-macros]]
@@ -626,7 +626,7 @@ version = "1.0.20"
 criteria = "safe-to-deploy"
 
 [[exemptions.ecdsa]]
-version = "0.17.0"
+version = "0.17.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.ed25519]]
@@ -646,7 +646,7 @@ version = "1.17.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.elliptic-curve]]
-version = "0.14.1"
+version = "0.14.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.encoding_rs]]
@@ -718,7 +718,7 @@ version = "0.1.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.fips204]]
-version = "0.4.6"
+version = "0.5.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.fixedbitset]]
@@ -1802,7 +1802,7 @@ version = "1.0.28"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde-saphyr]]
@@ -1814,11 +1814,11 @@ version = "0.7.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_core]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_derive]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_derive_internals]]
@@ -1826,7 +1826,7 @@ version = "0.30.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_json]]
-version = "1.0.151"
+version = "1.0.157"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_json_canonicalizer]]

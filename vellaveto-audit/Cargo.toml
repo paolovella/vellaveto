@@ -60,7 +60,7 @@ ark-snark = { version = "0.6", optional = true }
 # Phase 43: Centralized Audit Store (PostgreSQL backend)
 sqlx = { workspace = true, optional = true }
 # Phase 54: Post-Quantum Cryptography (ML-DSA-65, FIPS 204)
-fips204 = { version = "0.4", optional = true, default-features = false, features = ["ml-dsa-65", "default-rng"] }
+fips204 = { version = "0.5.1", optional = true, default-features = false, features = ["ml-dsa-65", "default-rng"] }
 
 [features]
 default = []
