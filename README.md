@@ -5,17 +5,13 @@
   <p>
     <a href="https://github.com/paolovella/vellaveto/releases"><img src="https://img.shields.io/github/v/release/paolovella/vellaveto?display_name=release" alt="Latest release"></a>
     <a href="https://github.com/paolovella/vellaveto/actions/workflows/ci.yml"><img src="https://github.com/paolovella/vellaveto/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-    <a href="https://github.com/paolovella/vellaveto/stargazers"><img src="https://img.shields.io/badge/stars-⭐_star_if_useful-yellow.svg?style=flat&logo=github" alt="GitHub Stars"></a>
+    <a href="https://github.com/paolovella/vellaveto/actions/workflows/security-audit.yml"><img src="https://github.com/paolovella/vellaveto/actions/workflows/security-audit.yml/badge.svg?branch=main" alt="Security Audit"></a>
+    <a href="https://github.com/paolovella/vellaveto/actions/workflows/formal-verification.yml"><img src="https://github.com/paolovella/vellaveto/actions/workflows/formal-verification.yml/badge.svg?branch=main" alt="Formal Verification"></a>
+    <a href="https://github.com/paolovella/vellaveto/actions/workflows/codeql.yml"><img src="https://github.com/paolovella/vellaveto/actions/workflows/codeql.yml/badge.svg?branch=main" alt="CodeQL"></a>
+    <a href="https://scorecard.dev/viewer/?uri=github.com/paolovella/vellaveto"><img src="https://api.scorecard.dev/projects/github.com/paolovella/vellaveto/badge" alt="OpenSSF Scorecard"></a>
     <a href="LICENSING.md"><img src="https://img.shields.io/badge/license-MPL--2.0_/_Apache--2.0_/_BUSL--1.1-blue.svg" alt="License: Three-tier"></a>
     <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/MSRV-1.89.0-orange.svg?logo=rust" alt="MSRV 1.89.0"></a>
-    <img src="https://img.shields.io/badge/tests-multi--crate-brightgreen.svg" alt="Tests across Rust, SDKs, and integration suites">
-    <img src="https://img.shields.io/badge/clippy-zero_warnings-brightgreen.svg" alt="Clippy: zero warnings">
-    <a href="docs/SECURITY_GUARANTEES.md"><img src="https://img.shields.io/badge/internal_security_audits-continuous-orange.svg" alt="Continuous internal security auditing"></a>
-    <a href="formal/"><img src="https://img.shields.io/badge/formal_verification-multi--tool-blueviolet.svg" alt="Multi-tool formal verification"></a>
     <a href="https://modelcontextprotocol.io/specification/2025-11-25"><img src="https://img.shields.io/badge/MCP-2025--11--25-blueviolet.svg" alt="MCP 2025-11-25"></a>
-    <a href="https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/"><img src="https://img.shields.io/badge/OWASP-Agentic_Top_10-red.svg" alt="OWASP Agentic Top 10"></a>
-    <a href="https://github.com/paolovella/vellaveto/actions/workflows/provenance-sbom.yml"><img src="https://img.shields.io/badge/SLSA-Level_3-green.svg" alt="SLSA Level 3"></a>
-    <a href="https://github.com/paolovella/vellaveto/actions/workflows/codeql.yml"><img src="https://github.com/paolovella/vellaveto/actions/workflows/codeql.yml/badge.svg?branch=main" alt="CodeQL"></a>
   </p>
   <p>
     <a href="#the-problem">The Problem</a> &middot;
