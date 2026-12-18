@@ -464,7 +464,10 @@ pub fn build_tls_acceptor(config: &TlsConfig) -> Result<Option<TlsAcceptor>, Tls
                 );
             }
 
-            let builder = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            // One provider for both the handshake and client-certificate
+            // verification, so mTLS never falls back to the process default.
+            let provider = Arc::new(provider);
+            let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
                 .with_protocol_versions(&protocol_versions)
                 .map_err(TlsError::Tls)?;
 
@@ -476,14 +479,15 @@ pub fn build_tls_acceptor(config: &TlsConfig) -> Result<Option<TlsAcceptor>, Tls
 
                 let client_ca = load_client_ca(Path::new(client_ca_path))?;
 
+                let client_ca = Arc::new(client_ca);
                 let client_verifier = if config.require_client_cert {
-                    WebPkiClientVerifier::builder(Arc::new(client_ca))
+                    WebPkiClientVerifier::builder_with_provider(client_ca, Arc::clone(&provider))
                         .build()
                         .map_err(|e| {
                             TlsError::Certificate(format!("Failed to build client verifier: {e}"))
                         })?
                 } else {
-                    WebPkiClientVerifier::builder(Arc::new(client_ca))
+                    WebPkiClientVerifier::builder_with_provider(client_ca, Arc::clone(&provider))
                         .allow_unauthenticated()
                         .build()
                         .map_err(|e| {
