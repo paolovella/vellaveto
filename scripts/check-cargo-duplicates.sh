@@ -32,11 +32,11 @@ BASELINE = {
     "crypto-common": ["0.1.7", "0.2.2"],
     "digest": ["0.10.7", "0.11.3"],
     "foldhash": ["0.1.5", "0.2.0"],
-    "getrandom": ["0.2.17", "0.3.4", "0.4.3"],
+    "getrandom": ["0.2.17", "0.3.4", "0.4.4"],
     "hashbrown": ["0.14.5", "0.15.5", "0.16.1", "0.17.1"],
     "itertools": ["0.13.0", "0.14.0"],
-    "r-efi": ["5.3.0", "6.0.0"],
-    "rand": ["0.10.3", "0.9.5"],
+    "r-efi": ["5.3.0", "7.2.0"],
+    "rand": ["0.10.5", "0.9.5"],
     "rand_core": ["0.10.1", "0.6.4", "0.9.5"],
     "reqwest": ["0.12.28", "0.13.4"],
     # Transient, introduced by ed25519-dalek 3.0. ed25519 3 depends on
@@ -57,7 +57,7 @@ BASELINE = {
     # ref-cast-impl, schemars_derive) has moved to syn 3. Only asn1-rs-derive,
     # reached through x509-parser 0.18.1, still pins syn 2 — this collapses back
     # to a single version once x509-parser updates.
-    "syn": ["2.0.119", "3.0.3"],
+    "syn": ["2.0.119", "3.0.10"],
     "tokio-tungstenite": ["0.29.0", "0.30.0"],
     # New. The workspace is on tower-http 0.7; kube-client 4.2.0 and both
     # reqwest lines (0.12.28 via mcpsec, 0.13.4 via opentelemetry-http 0.33)
