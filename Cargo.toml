@@ -43,7 +43,7 @@ uuid = { version = "1.23", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1.0"
 tracing = "0.1"
-metrics = "0.24"
+metrics = "0.25"
 async-trait = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "form", "query"] }
 # OpenTelemetry — the four otel crates and tracing-opentelemetry move as a set.
