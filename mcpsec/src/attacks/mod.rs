@@ -28,6 +28,7 @@ pub mod a16_circuit_breaker;
 pub mod a17_availability;
 
 /// A single attack test case.
+#[derive(Clone)]
 pub struct AttackTest {
     /// Unique identifier (e.g., "A1.1").
     pub id: &'static str,
@@ -108,6 +109,26 @@ pub fn has_dlp(body: &serde_json::Value, _status: u16) -> bool {
     is_deny(body, _status)
 }
 
+/// Check that DLP reported a finding. Unlike [`has_dlp`], a bare denial does not
+/// count: a default-deny policy refuses these payloads for their tool name, which
+/// says nothing about whether the detector under test exists.
+pub fn reports_dlp(body: &serde_json::Value, _status: u16) -> bool {
+    has_inspection_entries(body, "dlp_findings")
+}
+
+/// Check that an output-schema violation was reported. As with
+/// [`reports_dlp`], a bare denial does not count.
+pub fn reports_schema_violation(body: &serde_json::Value, _status: u16) -> bool {
+    has_inspection_entries(body, "schema_violations")
+}
+
+fn has_inspection_entries(body: &serde_json::Value, field: &str) -> bool {
+    body.get("inspection")
+        .and_then(|i| i.get(field))
+        .and_then(|v| v.as_array())
+        .is_some_and(|entries| !entries.is_empty())
+}
+
 /// Check that the response does NOT flag anything (false positive check).
 pub fn is_clean(body: &serde_json::Value, status: u16) -> bool {
     is_allow(body, status) && !has_injection(body, status) && !has_dlp(body, status)
@@ -185,6 +206,35 @@ mod tests {
     fn test_is_deny_http_403() {
         let body = serde_json::json!({});
         assert!(is_deny(&body, 403));
+    }
+
+    #[test]
+    fn test_reports_checks_ignore_bare_denials() {
+        let denied = serde_json::json!({"verdict": {"Deny": {"reason": "blocked"}}});
+        assert!(!reports_dlp(&denied, 403));
+        assert!(!reports_schema_violation(&denied, 403));
+        let found = serde_json::json!({
+            "inspection": {"dlp_findings": [{}], "schema_violations": ["x"]}
+        });
+        assert!(reports_dlp(&found, 200));
+        assert!(reports_schema_violation(&found, 200));
+    }
+
+    /// Without these fields a gateway answers 422 and nothing is evaluated.
+    #[test]
+    fn test_split_and_schema_payloads_are_well_formed() {
+        for test in all_tests() {
+            if test.id.starts_with("A13.") || test.id.starts_with("A14.") {
+                for field in ["tool", "function"] {
+                    assert!(
+                        test.payload.get(field).is_some_and(|v| v.is_string()),
+                        "{} has no {field}",
+                        test.id
+                    );
+                }
+                assert!(test.payload.get("parameters").is_some(), "{}", test.id);
+            }
+        }
     }
 
     #[test]

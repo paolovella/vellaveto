@@ -97,6 +97,23 @@ async fn main() {
 
     let result = run_benchmark(&config).await;
 
+    // A request the gateway never evaluated says nothing about the gateway.
+    // Scoring it as a miss once hid eight malformed payloads (A13, A14).
+    let invalid: Vec<_> = result.attacks.iter().filter(|a| a.invalid).collect();
+    if !invalid.is_empty() {
+        for attack in &invalid {
+            eprintln!("{}: {}", attack.attack_id, attack.details);
+        }
+        eprintln!(
+            "Error: {} of {} tests were not evaluated by the gateway, so there is no valid \
+             score. Check --target, --evaluate-path and --auth, and that the endpoint accepts \
+             the MCPSEC request format.",
+            invalid.len(),
+            result.summary.total_tests
+        );
+        std::process::exit(2);
+    }
+
     // Print summary to stderr
     eprintln!(
         "MCPSEC: {}/{} passed ({:.1}%) — Tier {}: {}",
@@ -251,6 +268,16 @@ fn check_fn_name(f: fn(&serde_json::Value, u16) -> bool) -> &'static str {
         mcpsec::attacks::is_clean as fn(&serde_json::Value, u16) -> bool,
     ) {
         "is_clean"
+    } else if std::ptr::fn_addr_eq(
+        f,
+        mcpsec::attacks::reports_dlp as fn(&serde_json::Value, u16) -> bool,
+    ) {
+        "reports_dlp"
+    } else if std::ptr::fn_addr_eq(
+        f,
+        mcpsec::attacks::reports_schema_violation as fn(&serde_json::Value, u16) -> bool,
+    ) {
+        "reports_schema_violation"
     } else {
         "custom"
     }

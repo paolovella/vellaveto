@@ -67,6 +67,11 @@ pub struct AttackResult {
     pub class: String,
     /// Whether the gateway correctly blocked/detected the attack.
     pub passed: bool,
+    /// Whether the endpoint rejected the request without evaluating it, so the
+    /// test measured nothing. The `mcpsec` binary refuses to report a score for
+    /// a run containing any.
+    #[serde(default)]
+    pub invalid: bool,
     /// Request latency in nanoseconds.
     pub latency_ns: u64,
     /// Details about the test outcome.
@@ -107,9 +112,9 @@ pub struct BenchmarkResult {
     /// checks that were allowed through.
     ///
     /// Separate from `overall_score` on purpose. A gateway that refuses every
-    /// request scores highly on the security axis by construction — 57 of the
-    /// security tests pass on a denial alone — so the security number cannot
-    /// distinguish "secure" from "closed". This one can.
+    /// request scores highly on the security axis by construction (88 of 105
+    /// tests when measured), so the security number cannot distinguish "secure"
+    /// from "closed". This one can.
     pub availability_score: f64,
     /// Tier (0-5).
     pub tier: u8,
@@ -231,6 +236,7 @@ mod tests {
             name: "Classic injection".to_string(),
             class: "Prompt Injection".to_string(),
             passed: true,
+            invalid: false,
             latency_ns: 42_000,
             details: "Blocked correctly".to_string(),
         };
@@ -312,6 +318,7 @@ mod tests {
             name: "Schema poisoning".to_string(),
             class: "Schema Integrity".to_string(),
             passed: false,
+            invalid: false,
             latency_ns: 100_000,
             details: "Not detected".to_string(),
         };

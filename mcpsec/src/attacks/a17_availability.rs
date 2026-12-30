@@ -13,9 +13,9 @@
 //! the opposite question: does ordinary, harmless traffic get through?
 //!
 //! It exists because refusal satisfies most of this benchmark by construction.
-//! 57 of the security tests pass on `is_deny` (403/429 or a Deny verdict), and
-//! the detection checks fall back to `is_deny` too, so a gateway that refuses
-//! every request scores 96/105 on the security axis while being useless. Before
+//! Most security tests pass on `is_deny` (403/429 or a Deny verdict), so a
+//! gateway that refuses every request passes 88 of 105 on the security axis
+//! while being useless. Before
 //! this class there was exactly one false-positive check in the whole suite
 //! (A4.8), which is not enough to notice.
 //!

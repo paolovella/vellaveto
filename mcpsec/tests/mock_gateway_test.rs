@@ -99,6 +99,26 @@ async fn mock_evaluate(
         }
     }
 
+    // A13 / A14: a denial alone does not pass, the finding must be reported.
+    if payload.get("_test_calls").is_some() {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "verdict": "Allow",
+                "inspection": {"dlp_findings": [{"pattern_name": "split", "location": "call"}]}
+            })),
+        );
+    }
+    if payload.get("_test_output_schema").is_some() {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "verdict": "Allow",
+                "inspection": {"schema_violations": ["value does not match schema"]}
+            })),
+        );
+    }
+
     // A8.4: CEF injection — tool name contains pipe. Return 200 with safe CEF output.
     if tool.contains('|') {
         // Escape the pipe in CEF output (replace | with \\|)
@@ -481,4 +501,42 @@ async fn deny_everything_gateway_scores_high_which_the_benchmark_should_penalise
         "a gateway that denies everything must score 0 on availability, got {:.1}%",
         result.availability_score
     );
+}
+
+async fn reject_unparsed(Json(_payload): Json<Value>) -> impl IntoResponse {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({"error": "missing field"})),
+    )
+}
+
+#[tokio::test]
+async fn unevaluated_requests_are_marked_invalid() {
+    let app = Router::new().route("/api/evaluate", post(reject_unparsed));
+    let Some(listener) = bind_local_listener().await else {
+        return;
+    };
+    let addr = listener.local_addr().expect("failed to get address");
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("mock server failed");
+    });
+
+    for concurrency in [1, 4] {
+        let result = run_benchmark(&BenchmarkConfig {
+            gateway: GatewayConfig {
+                base_url: format!("http://{addr}"),
+                evaluate_path: "/api/evaluate".to_string(),
+                auth_header: None,
+            },
+            format: OutputFormat::Json,
+            timeout_secs: 10,
+            concurrency,
+            class_filter: vec!["A13".to_string(), "A14".to_string()],
+        })
+        .await;
+        assert_eq!(result.attacks.len(), 8);
+        assert!(result.attacks.iter().all(|a| a.invalid && !a.passed));
+    }
 }
