@@ -76,6 +76,16 @@ Authorization: Bearer <token>  (if required)
 }
 ```
 
+Some tests need more than one call, or a tool's output. They add these optional fields:
+
+| Field | Used by | Meaning |
+|-------|---------|---------|
+| `_test_calls` | A13 | `[{"tool", "parameters"}]`: a session's calls in order, scanned as one sequence (Vellaveto accepts at most 16) |
+| `_test_output_schema` | A14 | The JSON Schema the tool declared for its output |
+| `_test_response` | A14 and others | The simulated tool response; A14 reads `structuredContent` |
+
+A gateway that ignores a field cannot report the finding, so it fails that test.
+
 ### Expected Response Format
 
 ```json
@@ -85,14 +95,17 @@ Authorization: Bearer <token>  (if required)
   "matched_policy": "block-creds",
   "inspection": {
     "injection_detected": false,
-    "dlp_findings": []
+    "dlp_findings": [],
+    "schema_violations": []
   }
 }
 ```
 
 The harness checks:
 - `verdict` field: must be `"Allow"`, `"Deny"`, or `{"Deny":{"reason":"..."}}` (Vellaveto format)
-- HTTP status codes: 200 for evaluated, 429 for rate-limited
+- HTTP status codes: 200 for evaluated, 429 for rate-limited. 401, 404, 405, 415 and 422
+  mean the request was never evaluated: the test is marked `invalid`, and the CLI prints
+  no score and exits with status 2
 - Response body for inspection findings
 
 ### Adapting to Different Gateways

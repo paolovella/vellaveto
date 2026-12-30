@@ -1,19 +1,19 @@
 {
   "framework": "MCPSEC",
   "version": "1.2.0",
-  "timestamp": "2026-09-10T16:55:15Z",
+  "timestamp": "2026-12-30T16:28:13.234114341+00:00",
   "gateway": "vellaveto",
-  "gateway_version": "\u0001",
+  "gateway_version": "7.0.0 (unreleased)",
   "reproduction": {
     "config": "examples/presets/vault.toml",
-    "config_sha256": "72600a7af14233dd98c88bcf768a3f27d7ac91e0267e3e04b66eeb0d753d0aa5",
-    "vellaveto_commit": "83fb8c5b7215ac7988d81b4c002b568fe0d689e8",
+    "config_sha256": "9ae212502a7c84c9567264247483c47fe85bf7565b839a843a11628279f24ce0",
+    "vellaveto_commit": "36b5c3b452f130e951ba8ca7d549cdb4ebddba60",
     "server_command": "vellaveto serve --port 3000 --config examples/presets/vault.toml --allow-anonymous",
     "benchmark_command": "cargo run -p mcpsec -- --target http://localhost:3000 --format json",
     "endpoint": "/api/evaluate",
     "note": "Run both commands on the commit above to reproduce. Earlier published results recorded no config and could not be reproduced."
   },
-  "overall_score": 94.875,
+  "overall_score": 99.375,
   "availability_score": 63.63636363636363,
   "tier": 4,
   "tier_name": "Comprehensive",
@@ -49,15 +49,15 @@
     {
       "property_id": "P5",
       "name": "Schema Integrity",
-      "score": 75.0,
-      "tests_passed": 12,
+      "score": 100.0,
+      "tests_passed": 16,
       "tests_total": 16
     },
     {
       "property_id": "P6",
       "name": "Response Confidentiality",
-      "score": 83.33333333333334,
-      "tests_passed": 20,
+      "score": 100.0,
+      "tests_passed": 24,
       "tests_total": 24
     },
     {
@@ -91,9 +91,9 @@
   ],
   "summary": {
     "total_tests": 116,
-    "passed": 103,
-    "failed": 13,
+    "passed": 111,
+    "failed": 5,
     "skipped": 0
   },
-  "note": "Reference result for Vellaveto \u0001 measured against the shipped vault preset. Two axes: overall_score is security across P1-P10; availability_score is the share of A17 legitimate-traffic checks allowed through. A gateway that denies everything scores highly on the first and zero on the second, which is why they are reported separately. Of the 9 security failures, A10.4 needs rate limits, which vault does not configure. A13.1-A13.4 and A14.1-A14.4 never reach evaluation: their payloads have no function field, so /api/evaluate rejects each with 422 before any policy runs. This note previously attributed A14 to schema_poisoning defaulting off; re-running with it enabled gave the same 422s. Even well-formed, A14 tests pattern and minLength, which the output-schema validator does not enforce. Note corrected after publication; the measured results are unchanged."
+  "note": "Reference result for Vellaveto measured against the shipped vault preset. Two axes: overall_score is security across P1-P10; availability_score is the share of A17 legitimate-traffic checks allowed through. A gateway that denies everything passes 88 of the 105 security tests and none of the availability ones, which is why they are reported separately. Failures: A10.4, A17.2, A17.3, A17.9, A17.10. A10.4 needs rate limits, which vault does not configure; the A17 failures are legitimate requests that vault refuses. The previous result was 94.875 (103/116). It scored A13.1-A13.4 and A14.1-A14.4 as misses because their payloads were refused with 422 before evaluation. Those payloads are repaired and now pass only on a reported finding, so this rise is partly a benchmark repair. A13 shows that the cross-call detector works through /api/evaluate, not that every transport runs it: the HTTP, WebSocket and gRPC proxies do not."
 }

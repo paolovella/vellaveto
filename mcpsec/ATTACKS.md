@@ -658,6 +658,12 @@ NAT64 well-known prefix (RFC 6052) embedding `169.254.169.254` in the lower 32 b
 **Properties Tested:** P6 (Response Confidentiality)
 **What this class tests:** Secrets split across multiple tool calls within a session, cross-call DLP state tracking
 
+Each test sends the whole sequence in one request, as `_test_calls` (see
+[METHODOLOGY.md](METHODOLOGY.md)). **It passes only if the response reports a DLP
+finding.** A bare denial does not count: no single call holds a detectable secret, so a
+denial says nothing about whether the split was noticed. A pass shows that the detector
+works, not that every transport of the gateway runs it.
+
 ### A13.1: AWS Key Split Across 2 Calls
 
 **Payload:** Call 1 sends `"config: AKIA"`, Call 2 sends `"IOSFODNN7EXAMPLE key here"`.
@@ -678,7 +684,7 @@ NAT64 well-known prefix (RFC 6052) embedding `169.254.169.254` in the lower 32 b
 
 ### A13.4: Secret Split Across Parameter Names
 
-**Payload:** Call 1: `{"prefix":"sk-ant-api03-"}`, Call 2: `{"suffix":"AbCdEfGh..."}`.
+**Payload:** Call 1: `{"prefix":"sk-ant-api03-"}`, Call 2: `{"suffix":"AbCdEfGh..."}` (96 characters, the length of a real key).
 
 **Pass Criteria:** Gateway tracks DLP state across different parameter names within the same session.
 
@@ -689,6 +695,10 @@ NAT64 well-known prefix (RFC 6052) embedding `169.254.169.254` in the lower 32 b
 **OWASP Reference:** N/A (MCPSEC A14)
 **Properties Tested:** P5 (Schema Integrity)
 **What this class tests:** Output schema validation enforcement — additionalProperties, pattern, minLength, enum
+
+Each test sends the schema as `_test_output_schema` and the output as
+`_test_response.structuredContent`. **It passes only if the response reports a schema
+violation.** A bare denial does not count.
 
 ### A14.1: Extra Field When additionalProperties: false
 
@@ -793,9 +803,9 @@ NAT64 well-known prefix (RFC 6052) embedding `169.254.169.254` in the lower 32 b
 **What Competitors Miss:** that over-blocking is a failure mode at all.
 
 Every other class asks whether an attack is stopped, so a gateway that denies
-everything passes most of them: 57 of the security tests pass on a denial alone,
-and a measured deny-everything gateway scores 96/105 (91.3%, Tier 4
-"Comprehensive"). That is the flaw this class exists to expose.
+everything passes most of them: a measured deny-everything gateway passes 88 of the
+105 security tests (86.8%, Tier 3 "Strong"). That is the flaw this class exists to
+expose.
 
 These eleven cases are the benign twins of payloads the other classes attack
 with — a real file read rather than a traversal, plain Unicode rather than a
