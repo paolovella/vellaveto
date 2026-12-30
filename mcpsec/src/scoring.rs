@@ -347,6 +347,7 @@ mod tests {
                 name: t.name.to_string(),
                 class: t.class.to_string(),
                 passed: true,
+                invalid: false,
                 latency_ns: 0,
                 details: String::new(),
             })
@@ -369,6 +370,7 @@ mod tests {
                 name: t.name.to_string(),
                 class: t.class.to_string(),
                 passed: false,
+                invalid: false,
                 latency_ns: 0,
                 details: String::new(),
             })

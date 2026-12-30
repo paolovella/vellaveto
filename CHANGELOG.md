@@ -16,6 +16,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   this breaks at compile time is code that was failing on every call. TypeScript already took
   a string. Go's `BatchEvaluate` takes `""` for "use the server's policies"; Java takes `null`.
 
+### Security
+
+- **Cross-call DLP never fired on the stdio relay.** The relay gave the tracker each
+  call's serialized JSON arguments, so the end of one value and the start of the next were
+  separated by JSON punctuation (`"}` … `{"content":"`), and a secret split across two calls
+  never matched. The tracker's own tests passed because they fed it plain strings. All
+  seven relay paths now scan argument values per field path, plus one stream over all
+  values for secrets split between differently named fields. Arguments nested too deeply to
+  scan are denied. The HTTP, WebSocket and gRPC proxies have no cross-call DLP; that is now
+  in the README's Limitations.
+- **The gRPC proxy validated the wrong object against a tool's output schema, and only
+  logged the result.** It checked the whole JSON-RPC reply instead of
+  `result.structuredContent`, so real violations went unnoticed and a tool with required
+  fields was always reported. It now checks `structuredContent` and blocks a violation, as
+  the other transports do.
+- `fips204` 0.5.1 → 0.5.2 (RUSTSEC-2026-0707, secret-dependent branches in signing on some
+  targets), `es-toolkit` and `minimatch` in the admin console, `domutils` in the site, and
+  the yanked `field-offset` 0.3.6 in the desktop app.
+
+### Added
+
+- **Output schemas' value constraints are enforced** on `structuredContent`: `pattern`,
+  `minLength`/`maxLength`, `enum`, `const`, numeric bounds and `multipleOf`, as well as
+  `type` lists and `additionalProperties: false` without `properties`. A tool whose declared
+  schema holds an invalid or uncompilable constraint has that schema refused. Violation
+  messages do not quote the value. Unsupported keywords are listed in Limitations.
+- `/api/evaluate` accepts `_test_output_schema` and `_test_calls`, and reports
+  `inspection.schema_violations`.
+
+### Changed
+
+- **MCPSEC A13 and A14 now test something.** Their payloads reach the evaluator, and they
+  pass only on a reported finding, not on a denial. A request the gateway never evaluated
+  (401, 404, 405, 415, 422) is marked `invalid`, and the CLI then prints no score and exits
+  with 2. The `vault` reference result goes from 103/116 (94.9%) to 111/116 (99.4%), and a
+  deny-everything gateway from 91.3% to 86.8%.
+
 ### Fixed
 
 - **The Helm chart's server could not start, and nowhere in it could persist an audit

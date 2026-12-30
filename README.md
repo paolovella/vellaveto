@@ -425,9 +425,9 @@ Formal verification spans TLA+, Verus, Kani, Lean 4, Coq, and Alloy. Current cou
 <!-- VELLAVETO:EVIDENCE:START -->
 | Evidence item | Count |
 |---|---:|
-| Rust tests | 13231 |
+| Rust tests | 13267 |
 | SDK tests | 1060 |
-| Total tests tracked by manifest | 14291 |
+| Total tests tracked by manifest | 14327 |
 | Verus verified items | 1046 |
 | Kani proof harnesses | 124 |
 | TLA+ specs | 13 |
@@ -450,7 +450,7 @@ Four limitations documented in earlier releases have since been closed. This is 
 record of those four only — it is not a claim that none remain. Current ones are in
 [Limitations](#limitations) below.
 
-- **Cross-call DLP** — `SessionDlpTracker` with overlap buffers detects secrets split across multiple tool calls within a session (~150 bytes state per field). See [`cross_call_dlp.rs`](vellaveto-mcp/src/inspection/cross_call_dlp.rs).
+- **Cross-call DLP** — `CrossCallDlpTracker` with overlap buffers detects secrets split across multiple tool calls within a session, on the stdio relay and the A2A listener. The HTTP, WebSocket and gRPC proxies do not run it (see [Limitations](#limitations)). See [`cross_call_dlp.rs`](vellaveto-mcp/src/inspection/cross_call_dlp.rs).
 - **TLS termination** — Built-in rustls-based TLS/mTLS via the [`vellaveto-tls`](vellaveto-tls/) crate. Supports SPIFFE identity extraction, post-quantum key exchange policies, and automatic ALPN negotiation. External reverse proxy remains optional.
 - **Preset directory drift** — `vellaveto-proxy/presets/` (shipped, embedded via `include_str!`) and `examples/presets/` (what `scripts/install.sh` and the signup response tell a new user to pass to `--config`) had diverged on six presets, the `examples/` copy missing `[source_trust]`, `[[sink_classification.rules]]` and `[intent_scope]`. The two directories are now byte-identical and a test enforces it; the previous guard compared filenames, which could not catch a difference in contents. The enforcement delta was concentrated in two settings: `source_trust.untrusted_tools` defaults to empty, so no tool output was classified untrusted and the `[acis]` tainted-privileged-sink guard had nothing of the preset's own classification to fire on; and `intent_scope` is `Option`, so an absent table meant no sink-class restriction, no denied tools and no tool-count cap at all. `sink_classification` was the milder case — `fallback_to_heuristic` defaults true, so sinks were still classified, just without the preset's explicit rules.
 - **Independent verification** — [Bug bounty program](SECURITY_BOUNTY.md) (HackerOne + Huntr), [OSTIF audit scope](docs/OSTIF_AUDIT_SCOPE.md), Codecov integration, and OpenSSF Best Practices Badge enrollment.
@@ -467,11 +467,13 @@ With that caveat, the current reference result is [mcpsec/results/vellaveto-v7.0
 
 | Axis | Score |
 |---|---|
-| Security | **94.9% (Tier 4: Comprehensive)** |
+| Security | **99.4% (Tier 4: Comprehensive)** |
 | Availability | **63.6%** |
-| Tests | 103/116 passed |
+| Tests | 111/116 passed |
 
-The result file records the config, its SHA-256, the commit and both commands, so it can be reproduced. Of the nine security failures, A10.4 needs rate limits, which `vault` does not configure. The other eight, A13.1–A13.4 and A14.1–A14.4, **never reach evaluation**: their payloads have no `function` field, so `/api/evaluate` rejects each with a 422 before any policy runs, and the benchmark scores that as a miss. They measure a bug in those benchmark payloads, not the gateway. This paragraph used to attribute them to `schema_poisoning` defaulting off (A14) and to cross-call DLP being session-scoped (A13). Re-running A14 against `vault` with `schema_poisoning` enabled gave the same four 422s, so the first explanation was wrong. And even with well-formed payloads, A14 tests `pattern` and `minLength`, which the output-schema validator does not enforce (see [Limitations](#limitations)).
+The result file records the config, its SHA-256, the commit and both commands, so it can be reproduced. The one security failure is A10.4, which needs rate limits that `vault` does not configure. The other four failures are legitimate A17 requests that `vault` refuses.
+
+The previous result was 94.9% (103/116). The eight tests that changed are A13.1–A13.4 and A14.1–A14.4. Their payloads used to be malformed: `/api/evaluate` refused each with a 422 before evaluating anything, and the benchmark scored that as a miss. They now reach the detectors, and pass only when the gateway *reports* the finding; a plain denial does not count. So the rise is partly a repaired benchmark, and partly new enforcement of schema value constraints. **A13 passing means the detector works when it is run. It does not mean every transport runs it**: see [Limitations](#limitations).
 
 The earlier published figure of 100/100 (Tier 5) recorded no config, no command and no commit, and re-running the benchmark across all 18 shipped presets did not reproduce it on any of them. [That file](mcpsec/results/vellaveto-v6.1.json) is retained as a historical record and marked superseded.
 
@@ -528,11 +530,11 @@ are hedged the way they are.
 ### Supply chain
 
 - **`cargo-vet` is change-detection, not review.** `supply-chain/audits.toml` contains **zero
-  first-party audits**; all **649** dependency entries are *exemptions* pinned to an exact
+  first-party audits**; all **644** dependency entries are *exemptions* pinned to an exact
   version. What the gate actually enforces is that a new version must be re-blessed
   deliberately — nobody has reviewed those crates' source. That number is checked against
   `supply-chain/config.toml` by `scripts/check-claim-anchors.sh`, because it had already
-  drifted once: it read 650 while the file held 649.
+  drifted once: it read 650 while the file held 649, and later 649 while it held 644.
 - **Two dependency surfaces have no first-party audit gate.** `dependency-audit.yml` gates
   npm (every discovered lockfile), Python build requirements and the Go modules, alongside
   the three Rust gates. `sdk/java` (maven) is not gated — OWASP dependency-check needs an
@@ -722,12 +724,16 @@ are hedged the way they are.
   - The check runs beside the Verus-verified consumption kernel
     (`verified_approval_consumption`), not inside it, so it is tested but not formally
     modelled.
-- **Output-schema validation checks structure, not value constraints.** `type`, `required`,
-  `properties` and `additionalProperties: false` are enforced on `structuredContent`;
-  `pattern`, `minLength`/`maxLength`, `enum` and numeric bounds are not. This used to be
-  listed as closed ("grammar-validated injection, JSON Schema `pattern` compiled to DFAs,
-  Phase 72"). Phase 72 added eight MCPSEC vectors and no validator code, and those vectors
-  never reach the evaluator (see [MCPSEC Benchmark](#mcpsec-benchmark)).
+- **Cross-call DLP does not cover every transport.** The stdio relay and the A2A listener
+  track secrets split across calls. The HTTP, WebSocket and gRPC proxies scan each call on
+  its own, so a secret split over two calls passes them.
+- **Output-schema validation covers part of JSON Schema.** Structure (`type`, `required`,
+  `properties`, `additionalProperties: false`) and value constraints (`pattern`,
+  `minLength`/`maxLength`, `enum`, `const`, numeric bounds, `multipleOf`) are enforced on
+  `structuredContent`. `$ref`, `anyOf`/`oneOf`/`allOf`/`not`, `patternProperties`, `format`,
+  array and object size limits, and `additionalProperties` given as a schema are **not**. A
+  `pattern` that cannot be compiled (lookaround or backreferences, for example) makes the
+  whole schema unusable, and it is refused rather than partly enforced.
 - **`schema_poisoning` defaults to `false`.** `fortress` and `sandworm-hardened` enable it,
   together with `governance.block_tool_drift`; the other presets leave both off.
 - **Checkpoint signatures prove less than they may seem to.** Every binary now signs
@@ -792,7 +798,7 @@ check is tracked in [docs/BOUNDARY_INVENTORY.md](docs/BOUNDARY_INVENTORY.md) Sec
 | Gap | Why it matters |
 |---|---|
 | Third-party security audit | Everything today is self-assessed. [OSTIF scope](docs/OSTIF_AUDIT_SCOPE.md) is an application, not a completed audit. |
-| First-party `cargo-vet` audits | 649 exemptions against an empty `audits.toml` means no dependency has been reviewed — the gate detects change, it does not vet. |
+| First-party `cargo-vet` audits | 644 exemptions against an empty `audits.toml` means no dependency has been reviewed — the gate detects change, it does not vet. |
 | A third-party gateway benchmarked on MCPSEC | We wrote the benchmark and the gateway. A number for someone else's gateway is what would make it a comparison. |
 
 ### Coverage
@@ -807,8 +813,8 @@ check is tracked in [docs/BOUNDARY_INVENTORY.md](docs/BOUNDARY_INVENTORY.md) Sec
 | DPoP | HTTP proxy OAuth path only, not every transport. |
 | A2A card verification | A2A listener only; the stdio relay does not verify Agent Cards, and `a2a` is off by default. |
 | Warrant canary issuance | Verification ships; issuance and publication do not, and none is published. |
-| Output-schema value constraints | `pattern`, length, `enum` and numeric bounds are not enforced on `structuredContent`; only structure is. |
-| MCPSEC A13/A14 payloads | Rejected with 422 (no `function` field) before evaluation, so those eight tests measure nothing yet. Fixing them is benchmark work, and A14 would then fail on the missing value constraints. |
+| Output-schema keywords | Structure and value constraints are enforced; `$ref`, combinators, `patternProperties`, `format` and size limits are not. |
+| Cross-call DLP | Stdio relay and A2A listener only; the HTTP, WebSocket and gRPC proxies scan each call on its own. |
 
 ### CI and supply chain
 

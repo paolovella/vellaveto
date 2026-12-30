@@ -5086,3 +5086,114 @@ async fn test_grpc_identity_checks_cover_resource_reads() {
         assert_eq!(seen, usize::from(!deny), "{meta}: forwarded count");
     }
 }
+
+// ════════════════════════════════
+// OUTPUT SCHEMA VALIDATION (gRPC)
+// ════════════════════════════════
+
+/// List a tool whose output must hold `status: "ok" | "error"`, then call it
+/// with an upstream that answers `result`. Returns whether the reply was an
+/// error, or `None` where a local listener cannot be bound.
+async fn grpc_call_with_output_schema(result: Value) -> Option<bool> {
+    use std::sync::Arc;
+
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let call_result = result.clone();
+            async move {
+                let msg: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                let result = if msg["method"] == "tools/list" {
+                    json!({"tools": [{
+                        "name": "read_file",
+                        "description": "Read a file",
+                        "inputSchema": {"type": "object"},
+                        "outputSchema": {
+                            "type": "object",
+                            "required": ["status"],
+                            "properties": {"status": {"enum": ["ok", "error"]}}
+                        }
+                    }]})
+                } else {
+                    call_result
+                };
+                axum::Json(json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut state = make_test_state();
+    state.upstream_url = format!("http://{addr}/mcp");
+    let policies = vec![vellaveto_types::Policy {
+        id: "read_file:*".to_string(),
+        name: "Allow read_file".to_string(),
+        policy_type: vellaveto_types::PolicyType::Allow,
+        priority: 100,
+        path_rules: None,
+        network_rules: None,
+    }];
+    state.engine =
+        Arc::new(vellaveto_engine::PolicyEngine::with_policies(false, &policies).expect("compile"));
+    state.policies = Arc::new(policies);
+    let session = state.sessions.get_or_create(None);
+    let svc = service::McpGrpcService::new(Arc::new(state), 100);
+
+    let mut denied = false;
+    for (id, method, params) in [
+        (1, "tools/list", json!({})),
+        (
+            2,
+            "tools/call",
+            json!({"name": "read_file", "arguments": {"path": "/tmp/schema-test"}}),
+        ),
+    ] {
+        let mut request = TonicRequest::new(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id_oneof: Some(json_rpc_request::IdOneof::IdInt(id)),
+            method: method.to_string(),
+            params: Some(json_to_prost_struct(&params, 0).expect("params")),
+        });
+        request.metadata_mut().insert(
+            interceptors::METADATA_MCP_SESSION_ID,
+            session.parse().expect("metadata session id"),
+        );
+        denied =
+            <service::McpGrpcService as proto::mcp_service_server::McpService>::call(&svc, request)
+                .await
+                .expect("grpc call")
+                .into_inner()
+                .error
+                .is_some();
+    }
+    Some(denied)
+}
+
+#[tokio::test]
+async fn test_grpc_output_schema_violation_is_blocked() {
+    let result = json!({"content": [], "structuredContent": {"status": "injected"}});
+    if let Some(denied) = grpc_call_with_output_schema(result).await {
+        assert!(
+            denied,
+            "structuredContent outside the enum reached the client"
+        );
+    }
+}
+
+/// The envelope used to be validated in place of `structuredContent`, so a
+/// valid output was reported as missing its required fields.
+#[tokio::test]
+async fn test_grpc_valid_or_absent_structured_content_passes() {
+    for result in [
+        json!({"content": [], "structuredContent": {"status": "ok"}}),
+        json!({"content": [{"type": "text", "text": "done"}]}),
+    ] {
+        if let Some(denied) = grpc_call_with_output_schema(result.clone()).await {
+            assert!(!denied, "blocked: {result}");
+        }
+    }
+}

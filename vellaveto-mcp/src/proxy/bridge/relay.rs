@@ -909,6 +909,15 @@ impl RelayState {
     /// Prevents unbounded HashMap growth from attacker-supplied unique tool names.
     const MAX_SAMPLING_PER_TOOL_ENTRIES: usize = 10_000;
 
+    /// Track string arguments across calls so split secrets are detected.
+    pub(super) fn enable_cross_call_dlp(&mut self) {
+        use crate::inspection::cross_call_dlp as dlp;
+        self.cross_call_dlp = Some(dlp::CrossCallDlpTracker::with_config(
+            dlp::DEFAULT_OVERLAP_BUFFER_SIZE,
+            dlp::MAX_TRACKED_JSON_FIELDS,
+        ));
+    }
+
     /// R227: Check per-tool sampling rate limit. Returns Ok(()) if allowed,
     /// Err(reason) if the tool has exceeded its sampling budget.
     pub(super) fn check_per_tool_sampling_limit(
@@ -1294,8 +1303,7 @@ impl ProxyBridge {
 
         // Phase 71 (R233-DLP-1): Initialize cross-call DLP tracker if enabled.
         if self.cross_call_dlp_enabled {
-            state.cross_call_dlp =
-                Some(crate::inspection::cross_call_dlp::CrossCallDlpTracker::new());
+            state.enable_cross_call_dlp();
             tracing::info!("Cross-call DLP tracker: ENABLED");
         }
 
@@ -2123,24 +2131,10 @@ impl ProxyBridge {
 
         // Phase 71 (R233-DLP-1): Cross-call DLP — detect secrets split across sequential tool calls.
         if let Some(ref mut tracker) = state.cross_call_dlp {
-            // SECURITY (R234-RLY-6): Fail-closed on serialization failure — if we
-            // can't serialize arguments, we can't DLP-scan them for cross-call leaks.
-            let args_str = match serde_json::to_string(&arguments) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!(
-                        "SECURITY: Cross-call DLP serialization failed for '{}': {} — denying (fail-closed)",
-                        tool_name, e
-                    );
-                    dlp_findings.push(crate::inspection::DlpFinding {
-                        pattern_name: "cross_call_dlp_serialization_failure".to_string(),
-                        location: format!("tools/call.{tool_name}"),
-                    });
-                    String::new()
-                }
-            };
+            // Pass the arguments themselves, not serialized text: JSON punctuation
+            // between two calls hides a secret split across them (see `scan_json`).
             let field_path = format!("tools/call.{tool_name}");
-            let cross_findings = tracker.scan_with_overlap(&field_path, &args_str);
+            let cross_findings = tracker.scan_json(&field_path, &arguments);
             if !cross_findings.is_empty() {
                 tracing::warn!(
                     "SECURITY: Cross-call DLP alert for tool '{}': {} findings",
@@ -4287,21 +4281,7 @@ impl ProxyBridge {
 
         // SECURITY (R235-RLY-2): Cross-call DLP — transport parity with handle_tool_call.
         if let Some(ref mut tracker) = state.cross_call_dlp {
-            let args_str = match serde_json::to_string(&uri_as_json) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!(
-                        "SECURITY: Cross-call DLP serialization failed for resources/read: {} — denying (fail-closed)",
-                        e
-                    );
-                    dlp_findings.push(crate::inspection::DlpFinding {
-                        pattern_name: "cross_call_dlp_serialization_failure".to_string(),
-                        location: "resources/read".to_string(),
-                    });
-                    String::new()
-                }
-            };
-            let cross_findings = tracker.scan_with_overlap("resources/read", &args_str);
+            let cross_findings = tracker.scan_json("resources/read", &uri_as_json);
             if !cross_findings.is_empty() {
                 tracing::warn!(
                     "SECURITY: Cross-call DLP alert for resources/read: {} findings",
@@ -5222,22 +5202,8 @@ impl ProxyBridge {
                 // SECURITY (R236-DLP-1): Cross-call DLP — detect secrets split across
                 // sequential sampling requests. Parity with handle_tool_call.
                 if let Some(ref mut tracker) = state.cross_call_dlp {
-                    let args_str = match serde_json::to_string(&params) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::error!(
-                                "SECURITY: Cross-call DLP serialization failed for sampling '{}': {} — denying (fail-closed)",
-                                tool_name, e
-                            );
-                            dlp_findings.push(crate::inspection::DlpFinding {
-                                pattern_name: "cross_call_dlp_serialization_failure".to_string(),
-                                location: format!("sampling/createMessage.{tool_name}"),
-                            });
-                            String::new()
-                        }
-                    };
                     let field_path = format!("sampling/createMessage.{tool_name}");
-                    let cross_findings = tracker.scan_with_overlap(&field_path, &args_str);
+                    let cross_findings = tracker.scan_json(&field_path, &params);
                     if !cross_findings.is_empty() {
                         tracing::warn!(
                             "SECURITY: Cross-call DLP in sampling '{}': {} findings",
@@ -5872,22 +5838,8 @@ impl ProxyBridge {
                 // SECURITY (R236-DLP-1): Cross-call DLP — detect secrets split across
                 // sequential elicitation requests. Parity with handle_tool_call.
                 if let Some(ref mut tracker) = state.cross_call_dlp {
-                    let args_str = match serde_json::to_string(&params) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::error!(
-                                "SECURITY: Cross-call DLP serialization failed for elicitation '{}': {} — denying (fail-closed)",
-                                tool_name, e
-                            );
-                            dlp_findings.push(crate::inspection::DlpFinding {
-                                pattern_name: "cross_call_dlp_serialization_failure".to_string(),
-                                location: format!("elicitation/create.{tool_name}"),
-                            });
-                            String::new()
-                        }
-                    };
                     let field_path = format!("elicitation/create.{tool_name}");
-                    let cross_findings = tracker.scan_with_overlap(&field_path, &args_str);
+                    let cross_findings = tracker.scan_json(&field_path, &params);
                     if !cross_findings.is_empty() {
                         tracing::warn!(
                             "SECURITY: Cross-call DLP in elicitation '{}': {} findings",
@@ -6308,22 +6260,8 @@ impl ProxyBridge {
 
         // SECURITY (R235-RLY-2): Cross-call DLP — transport parity with handle_tool_call.
         if let Some(ref mut tracker) = state.cross_call_dlp {
-            let args_str = match serde_json::to_string(&task_params) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!(
-                        "SECURITY: Cross-call DLP serialization failed for task '{}': {} — denying (fail-closed)",
-                        safe_task_method, e
-                    );
-                    dlp_findings.push(crate::inspection::DlpFinding {
-                        pattern_name: "cross_call_dlp_serialization_failure".to_string(),
-                        location: format!("task.{safe_task_method}"),
-                    });
-                    String::new()
-                }
-            };
             let field_path = format!("task.{safe_task_method}");
-            let cross_findings = tracker.scan_with_overlap(&field_path, &args_str);
+            let cross_findings = tracker.scan_json(&field_path, &task_params);
             if !cross_findings.is_empty() {
                 tracing::warn!(
                     "SECURITY: Cross-call DLP alert for task '{}': {} findings",
@@ -7521,22 +7459,8 @@ impl ProxyBridge {
 
                 // SECURITY (R235-RLY-2): Cross-call DLP — transport parity with handle_tool_call.
                 if let Some(ref mut tracker) = state.cross_call_dlp {
-                    let args_str = match serde_json::to_string(&params) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::error!(
-                                "SECURITY: Cross-call DLP serialization failed for extension '{}:{}': {} — denying (fail-closed)",
-                                safe_extension_id, safe_ext_method, e
-                            );
-                            dlp_findings.push(crate::inspection::DlpFinding {
-                                pattern_name: "cross_call_dlp_serialization_failure".to_string(),
-                                location: format!("ext:{safe_extension_id}:{safe_ext_method}"),
-                            });
-                            String::new()
-                        }
-                    };
                     let field_path = format!("ext:{safe_extension_id}:{safe_ext_method}");
-                    let cross_findings = tracker.scan_with_overlap(&field_path, &args_str);
+                    let cross_findings = tracker.scan_json(&field_path, &params);
                     if !cross_findings.is_empty() {
                         tracing::warn!(
                             "SECURITY: Cross-call DLP alert for extension '{}:{}': {} findings",
@@ -8136,22 +8060,8 @@ impl ProxyBridge {
             .take(256)
             .collect();
         if let Some(ref mut tracker) = state.cross_call_dlp {
-            let args_str = match serde_json::to_string(&params_to_scan) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!(
-                        "SECURITY: Cross-call DLP serialization failed for passthrough '{}': {} — denying (fail-closed)",
-                        passthrough_method, e
-                    );
-                    dlp_findings.push(crate::inspection::DlpFinding {
-                        pattern_name: "cross_call_dlp_serialization_failure".to_string(),
-                        location: format!("passthrough.{passthrough_method}"),
-                    });
-                    String::new()
-                }
-            };
             let field_path = format!("passthrough.{passthrough_method}");
-            let cross_findings = tracker.scan_with_overlap(&field_path, &args_str);
+            let cross_findings = tracker.scan_json(&field_path, &params_to_scan);
             if !cross_findings.is_empty() {
                 tracing::warn!(
                     "SECURITY: Cross-call DLP in passthrough '{}': {} findings",

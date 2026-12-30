@@ -5313,3 +5313,88 @@ async fn simulator_accepts_the_context_shape_the_sdks_now_send() {
         );
     }
 }
+
+// ════════════════════════════════
+// EVALUATE: SIMULATED INSPECTION (_test_* fields)
+// ════════════════════════════════
+
+/// POST an allowed action with `extra` fields; return status and body.
+async fn evaluate_with(extra: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    let (state, _tmp) = make_state();
+    let mut body = json!({
+        "tool": "file",
+        "function": "read",
+        "parameters": {"path": "/tmp/test"}
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    let resp = routes::build_router(state)
+        .oneshot(
+            Request::post("/api/evaluate")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn evaluate_reports_output_schema_violations() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"status": {"enum": ["ok", "error"]}}
+    });
+    let (_, body) = evaluate_with(json!({
+        "_test_output_schema": schema.clone(),
+        "_test_response": {"structuredContent": {"status": "injected"}}
+    }))
+    .await;
+    assert_eq!(
+        body["inspection"]["schema_violations"],
+        json!(["status: value is not in enum"])
+    );
+    // Inspection is reported beside the verdict and does not change it.
+    assert_eq!(body["verdict"], "Allow");
+
+    let (_, body) = evaluate_with(json!({
+        "_test_output_schema": schema,
+        "_test_response": {"structuredContent": {"status": "ok"}}
+    }))
+    .await;
+    assert!(body["inspection"].get("schema_violations").is_none());
+}
+
+#[tokio::test]
+async fn evaluate_reports_secret_split_across_simulated_calls() {
+    let call = |content: &str| json!({"tool": "w", "parameters": {"content": content}});
+    let (_, body) = evaluate_with(json!({
+        "_test_calls": [call("config: AKIA"), call("IOSFODNN7EXAMPLE key")]
+    }))
+    .await;
+    assert_eq!(
+        body["inspection"]["dlp_findings"][0]["pattern_name"],
+        "aws_access_key"
+    );
+
+    let (_, body) = evaluate_with(json!({
+        "_test_calls": [call("hello"), call("world")]
+    }))
+    .await;
+    assert!(body["inspection"].get("dlp_findings").is_none());
+}
+
+#[tokio::test]
+async fn evaluate_bounds_simulated_calls_and_omits_inspection_by_default() {
+    let (status, _) = evaluate_with(json!({"_test_calls": vec![json!({"tool": "w"}); 17]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = evaluate_with(json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("inspection").is_none());
+}

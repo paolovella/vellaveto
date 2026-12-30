@@ -19,14 +19,19 @@
 //! - Required properties are present
 //! - Property types match the declared type
 //! - No unexpected properties when `additionalProperties: false`
+//! - Value constraints: `pattern`, `minLength`/`maxLength`, `enum`, `const`,
+//!   numeric bounds and `multipleOf` (see `schema_constraints`)
 //!
-//! For full JSON Schema validation, consider adding the `jsonschema` crate.
+//! Not enforced: combinators (`anyOf`, `oneOf`, `allOf`, `not`), `$ref`,
+//! `patternProperties`, `format`, array and object size keywords, and
+//! `additionalProperties` given as a schema.
 
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use crate::extractor::normalize_method;
+use crate::schema_constraints::{self, Budget, Patterns};
 
 /// Registry mapping tool names to their declared output schemas.
 ///
@@ -38,8 +43,13 @@ pub struct OutputSchemaRegistry {
 
 #[derive(Clone)]
 enum SchemaEntry {
-    Valid(Value),
+    Valid(Arc<CompiledSchema>),
     Rejected(String),
+}
+
+struct CompiledSchema {
+    schema: Value,
+    patterns: Patterns,
 }
 
 /// Maximum number of tool schemas stored in the registry.
@@ -52,6 +62,10 @@ const INITIAL_SCHEMA_ENTRIES_CAPACITY: usize = 256;
 /// Maximum serialized size (bytes) of a single output schema.
 /// Schemas larger than this are silently dropped to prevent memory abuse.
 const MAX_SCHEMA_SIZE: usize = 64 * 1024; // 64 KB
+
+/// Maximum compiled patterns held across all schemas. Each may take up to
+/// 256 KB, so this bounds the registry's regex memory.
+const MAX_REGISTRY_PATTERNS: usize = 512;
 
 /// Result of validating structured output against a tool's declared schema.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,16 +133,7 @@ impl OutputSchemaRegistry {
                     continue;
                 }
 
-                match validate_declared_schema(schema) {
-                    Ok(()) => {
-                        schemas.insert(normalized_name, SchemaEntry::Valid(schema.clone()));
-                    }
-                    Err(reason) => {
-                        // Fail-closed marker: an explicitly declared but invalid schema
-                        // should not degrade to NoSchema (which would skip validation).
-                        schemas.insert(normalized_name, SchemaEntry::Rejected(reason));
-                    }
-                }
+                insert_schema(&mut schemas, normalized_name, schema);
             }
         }
     }
@@ -154,15 +159,7 @@ impl OutputSchemaRegistry {
         if schemas.len() >= MAX_SCHEMA_ENTRIES && !schemas.contains_key(&normalized_name) {
             return;
         }
-        match validate_declared_schema(&schema) {
-            Ok(()) => {
-                schemas.insert(normalized_name, SchemaEntry::Valid(schema));
-            }
-            Err(reason) => {
-                // Keep a rejection marker so validation can fail-closed later.
-                schemas.insert(normalized_name, SchemaEntry::Rejected(reason));
-            }
-        }
+        insert_schema(&mut schemas, normalized_name, &schema);
     }
 
     /// Check if a schema is registered for the given tool.
@@ -197,8 +194,8 @@ impl OutputSchemaRegistry {
             }
         };
 
-        let schema = match schemas.get(&normalized_name) {
-            Some(SchemaEntry::Valid(s)) => s.clone(),
+        let compiled = match schemas.get(&normalized_name) {
+            Some(SchemaEntry::Valid(s)) => Arc::clone(s),
             Some(SchemaEntry::Rejected(reason)) => {
                 return ValidationResult::Invalid {
                     violations: vec![format!("Declared outputSchema rejected: {}", reason)],
@@ -209,7 +206,12 @@ impl OutputSchemaRegistry {
         drop(schemas); // Release lock before validation
 
         let mut violations = Vec::new();
-        validate_value(structured_content, &schema, "", &mut violations);
+        Validation {
+            patterns: &compiled.patterns,
+            budget: Budget::new(),
+            violations: &mut violations,
+        }
+        .check(structured_content, &compiled.schema, "", 0);
 
         if violations.is_empty() {
             ValidationResult::Valid
@@ -242,7 +244,36 @@ impl Default for OutputSchemaRegistry {
     }
 }
 
-fn validate_declared_schema(schema: &Value) -> Result<(), String> {
+/// Compile and store a declared schema.
+///
+/// A schema that cannot be enforced leaves a `Rejected` marker, so validation
+/// fails closed instead of degrading to `NoSchema`, which would skip it.
+fn insert_schema(schemas: &mut HashMap<String, SchemaEntry>, name: String, schema: &Value) {
+    let mut other_patterns = 0usize;
+    for (key, entry) in schemas.iter() {
+        if let SchemaEntry::Valid(existing) = entry {
+            if *key != name {
+                other_patterns = other_patterns.saturating_add(existing.patterns.len());
+            } else if existing.schema == *schema {
+                return; // Unchanged; tools/list is often repeated.
+            }
+        }
+    }
+    let entry = match compile_declared_schema(schema) {
+        Ok(compiled)
+            if other_patterns.saturating_add(compiled.patterns.len()) > MAX_REGISTRY_PATTERNS =>
+        {
+            SchemaEntry::Rejected(format!(
+                "more than {MAX_REGISTRY_PATTERNS} patterns across all tools"
+            ))
+        }
+        Ok(compiled) => SchemaEntry::Valid(Arc::new(compiled)),
+        Err(reason) => SchemaEntry::Rejected(reason),
+    };
+    schemas.insert(name, entry);
+}
+
+fn compile_declared_schema(schema: &Value) -> Result<CompiledSchema, String> {
     if !schema.is_object() {
         return Err("outputSchema must be a JSON object".to_string());
     }
@@ -255,113 +286,133 @@ fn validate_declared_schema(schema: &Value) -> Result<(), String> {
             MAX_SCHEMA_SIZE
         ));
     }
-    Ok(())
+    Ok(CompiledSchema {
+        schema: schema.clone(),
+        patterns: Patterns::compile(schema, MAX_VALIDATION_DEPTH)?,
+    })
 }
 
 /// Maximum schema validation depth to prevent stack overflow from deeply nested schemas.
 const MAX_VALIDATION_DEPTH: usize = 32;
 
-/// Validate a JSON value against a JSON Schema-like structure.
-///
-/// This is a lightweight validator that handles the subset of JSON Schema
-/// commonly used in MCP tool output schemas:
-/// - `type` checking (string, number, integer, boolean, object, array, null)
-/// - `required` properties
-/// - `properties` with recursive type checking
-/// - `additionalProperties: false`
-fn validate_value(value: &Value, schema: &Value, path: &str, violations: &mut Vec<String>) {
-    validate_value_inner(value, schema, path, violations, 0);
+/// One run of the validator over a value.
+struct Validation<'a> {
+    patterns: &'a Patterns,
+    budget: Budget,
+    violations: &'a mut Vec<String>,
 }
 
-fn validate_value_inner(
-    value: &Value,
-    schema: &Value,
-    path: &str,
-    violations: &mut Vec<String>,
-    depth: usize,
-) {
-    if depth >= MAX_VALIDATION_DEPTH {
-        violations.push(format!(
-            "{}: schema validation depth limit ({}) exceeded",
-            display_path(path),
-            MAX_VALIDATION_DEPTH
-        ));
-        return;
-    }
-    // Check type constraint
-    if let Some(expected_type) = schema.get("type").and_then(|t| t.as_str()) {
-        let actual_type = json_type_name(value);
-        // "integer" also accepts numbers that are whole
-        let type_matches = actual_type == expected_type
-            || (expected_type == "integer" && value.is_number() && is_integer_value(value))
-            || (expected_type == "number" && value.is_number());
-
-        if !type_matches {
-            violations.push(format!(
-                "{}: expected type \"{}\", got \"{}\"",
+impl Validation<'_> {
+    /// Check `value` against the supported subset of JSON Schema listed in the
+    /// module documentation, recursing into `properties` and `items`.
+    fn check(&mut self, value: &Value, schema: &Value, path: &str, depth: usize) {
+        if depth >= MAX_VALIDATION_DEPTH {
+            self.violations.push(format!(
+                "{}: schema validation depth limit ({}) exceeded",
                 display_path(path),
-                expected_type,
-                actual_type
+                MAX_VALIDATION_DEPTH
             ));
-            return; // Don't validate properties of wrong type
+            return;
         }
-    }
+        if !self.budget.step(1, display_path(path), self.violations) {
+            return;
+        }
 
-    // For objects: check required, properties, additionalProperties
-    if let Some(obj) = value.as_object() {
-        // Check required properties
-        if let Some(required) = schema.get("required").and_then(|r| r.as_array()) {
-            for req in required {
-                if let Some(name) = req.as_str() {
-                    if !obj.contains_key(name) {
-                        violations.push(format!(
-                            "{}: missing required property \"{}\"",
-                            display_path(path),
-                            name
-                        ));
-                    }
-                }
+        if let Some(expected) = schema.get("type") {
+            let matches = match expected {
+                Value::String(name) => type_matches(value, name),
+                Value::Array(names) => names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|name| type_matches(value, name)),
+                _ => false,
+            };
+            if !matches {
+                self.violations.push(format!(
+                    "{}: expected type {}, got \"{}\"",
+                    display_path(path),
+                    expected,
+                    json_type_name(value)
+                ));
+                return; // Don't validate properties of wrong type
             }
         }
 
-        // Validate declared properties
-        if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
-            for (key, prop_schema) in props {
-                if let Some(val) = obj.get(key) {
-                    let child_path = if path.is_empty() {
-                        key.clone()
-                    } else {
-                        format!("{path}.{key}")
-                    };
-                    validate_value_inner(val, prop_schema, &child_path, violations, depth + 1);
-                }
-            }
+        schema_constraints::check(
+            value,
+            schema,
+            display_path(path),
+            self.patterns,
+            &mut self.budget,
+            self.violations,
+        );
 
-            // Check additionalProperties
-            // MCP 2025-06-18: Always allow "_meta" as an additional property,
-            // since resource links are attached via _meta fields in tool results.
-            if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
-                for key in obj.keys() {
-                    if !props.contains_key(key) && key != "_meta" {
-                        violations.push(format!(
-                            "{}: unexpected property \"{}\" (additionalProperties: false)",
-                            display_path(path),
-                            key
-                        ));
-                    }
-                }
-            }
+        if let Some(obj) = value.as_object() {
+            self.check_object(obj, schema, path, depth);
         }
-    }
 
-    // For arrays: validate items against items schema
-    if let Some(arr) = value.as_array() {
-        if let Some(items_schema) = schema.get("items") {
+        // For arrays: validate items against items schema
+        if let (Some(arr), Some(items_schema)) = (value.as_array(), schema.get("items")) {
             for (i, item) in arr.iter().enumerate() {
-                let child_path = format!("{path}[{i}]");
-                validate_value_inner(item, items_schema, &child_path, violations, depth + 1);
+                self.check(item, items_schema, &format!("{path}[{i}]"), depth + 1);
             }
         }
+    }
+
+    fn check_object(
+        &mut self,
+        obj: &serde_json::Map<String, Value>,
+        schema: &Value,
+        path: &str,
+        depth: usize,
+    ) {
+        if let Some(required) = schema.get("required").and_then(|r| r.as_array()) {
+            for name in required.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(name) {
+                    self.violations.push(format!(
+                        "{}: missing required property \"{}\"",
+                        display_path(path),
+                        name
+                    ));
+                }
+            }
+        }
+
+        let props = schema.get("properties").and_then(|p| p.as_object());
+        for (key, prop_schema) in props.into_iter().flatten() {
+            if let Some(val) = obj.get(key) {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                self.check(val, prop_schema, &child_path, depth + 1);
+            }
+        }
+
+        // MCP 2025-06-18: Always allow "_meta" as an additional property,
+        // since resource links are attached via _meta fields in tool results.
+        if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+            for key in obj.keys() {
+                if key != "_meta" && !props.is_some_and(|p| p.contains_key(key)) {
+                    self.violations.push(format!(
+                        "{}: unexpected property \"{}\" (additionalProperties: false)",
+                        display_path(path),
+                        key
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Whether `value` is of JSON Schema type `expected`.
+fn type_matches(value: &Value, expected: &str) -> bool {
+    match expected {
+        // "integer" also accepts floats that are whole
+        "integer" => value.is_number() && is_integer_value(value),
+        "number" => value.is_number(),
+        _ => json_type_name(value) == expected,
     }
 }
 

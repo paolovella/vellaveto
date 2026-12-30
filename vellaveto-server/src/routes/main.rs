@@ -1308,7 +1308,27 @@ struct EvaluateRequest {
     /// without requiring a live proxy connection.
     #[serde(default, rename = "_test_response")]
     test_response: Option<serde_json::Value>,
+    /// Optional `outputSchema` to validate `_test_response.structuredContent`
+    /// against, using the validator the proxies run on tool results.
+    #[serde(default, rename = "_test_output_schema")]
+    test_output_schema: Option<serde_json::Value>,
+    /// Optional earlier-to-later sequence of calls to run through the stdio
+    /// relay's cross-call DLP tracker. Inspection only: the calls are neither
+    /// evaluated against policy nor remembered after this request.
+    #[serde(default, rename = "_test_calls")]
+    test_calls: Vec<SimulatedCall>,
 }
+
+/// One call of a `_test_calls` sequence.
+#[derive(Debug, Deserialize)]
+struct SimulatedCall {
+    tool: String,
+    #[serde(default)]
+    parameters: serde_json::Value,
+}
+
+/// Maximum number of `_test_calls` in one request.
+const MAX_SIMULATED_CALLS: usize = 16;
 
 /// Query parameters for the evaluate endpoint.
 /// IMPROVEMENT_PLAN 10.4: Add ?trace=true for OPA-style decision logging.
@@ -1320,15 +1340,17 @@ struct EvaluateQuery {
     trace: bool,
 }
 
-/// Content inspection results from injection and DLP scanning.
-/// Only present when `_test_response` is provided in the request.
-#[derive(Serialize)]
+/// Content inspection results from injection, DLP and output-schema checks.
+/// Only present when a `_test_*` field is provided in the request.
+#[derive(Default, Serialize)]
 struct InspectionResults {
     injection_detected: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     injection_patterns: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     dlp_findings: Vec<DlpFindingSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    schema_violations: Vec<String>,
 }
 
 /// Summary of a DLP finding for the API response.
@@ -1347,7 +1369,7 @@ struct EvaluateResponse {
     /// Detailed evaluation trace (only present when ?trace=true).
     #[serde(skip_serializing_if = "Option::is_none")]
     trace: Option<vellaveto_types::EvaluationTrace>,
-    /// Content inspection results (only present when `_test_response` is provided).
+    /// Content inspection results (only present when a `_test_*` field is provided).
     #[serde(skip_serializing_if = "Option::is_none")]
     inspection: Option<InspectionResults>,
 }
@@ -2285,6 +2307,14 @@ async fn evaluate(
     Json(req): Json<EvaluateRequest>,
 ) -> Result<Json<EvaluateResponse>, (StatusCode, Json<ErrorResponse>)> {
     let eval_start = std::time::Instant::now();
+    if req.test_calls.len() > MAX_SIMULATED_CALLS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!("Too many _test_calls entries (max {MAX_SIMULATED_CALLS})"),
+            }),
+        ));
+    }
     let mut action = req.action;
     let from_trusted_proxy = proxy_ctx
         .as_ref()
@@ -3223,7 +3253,7 @@ async fn evaluate(
     // MCPSEC benchmark support: when `_test_response` is provided, run injection
     // and DLP scanners on the simulated tool response content. This lets external
     // benchmarks test the gateway's detection capabilities through the evaluate API.
-    let inspection = if let Some(ref test_response) = req.test_response {
+    let mut inspection = req.test_response.as_ref().map(|test_response| {
         // Wrap as MCP result structure for scanner compatibility.
         // The scanners expect {"result": {"content": [...]}} format.
         let as_result = json!({"result": test_response});
@@ -3286,14 +3316,29 @@ async fn evaluate(
         dlp_findings.sort_by(|a, b| a.pattern_name.cmp(&b.pattern_name));
         dlp_findings.dedup_by(|a, b| a.pattern_name == b.pattern_name && a.location == b.location);
 
-        Some(InspectionResults {
+        InspectionResults {
             injection_detected,
             injection_patterns,
             dlp_findings,
-        })
-    } else {
-        None
-    };
+            schema_violations: Vec::new(),
+        }
+    });
+
+    if let Some(ref schema) = req.test_output_schema {
+        let structured = req
+            .test_response
+            .as_ref()
+            .and_then(|r| r.get("structuredContent"));
+        inspection
+            .get_or_insert_with(InspectionResults::default)
+            .schema_violations = inspect_output_schema(&action.tool, schema, structured);
+    }
+    if !req.test_calls.is_empty() {
+        inspection
+            .get_or_insert_with(InspectionResults::default)
+            .dlp_findings
+            .extend(inspect_call_sequence(&req.test_calls));
+    }
 
     Ok(Json(EvaluateResponse {
         verdict,
@@ -3302,6 +3347,41 @@ async fn evaluate(
         trace: eval_trace,
         inspection,
     }))
+}
+
+/// Validate simulated structured output against a simulated `outputSchema`.
+/// Returns nothing when there is no structured content, as in the proxies.
+fn inspect_output_schema(
+    tool: &str,
+    schema: &serde_json::Value,
+    structured: Option<&serde_json::Value>,
+) -> Vec<String> {
+    use vellaveto_mcp::output_validation::{OutputSchemaRegistry, ValidationResult};
+
+    let Some(structured) = structured else {
+        return Vec::new();
+    };
+    let registry = OutputSchemaRegistry::new();
+    registry.register(tool, schema.clone());
+    match registry.validate(tool, structured) {
+        ValidationResult::Valid => Vec::new(),
+        ValidationResult::Invalid { violations } => violations,
+        // Unreachable after `register`; reported rather than read as valid.
+        ValidationResult::NoSchema => vec!["output schema was not registered".to_string()],
+    }
+}
+
+/// Run a simulated sequence of calls through a fresh cross-call DLP tracker.
+fn inspect_call_sequence(calls: &[SimulatedCall]) -> Vec<DlpFindingSummary> {
+    let mut tracker = vellaveto_mcp::inspection::cross_call_dlp::CrossCallDlpTracker::new();
+    calls
+        .iter()
+        .flat_map(|call| tracker.scan_json(&format!("tools/call.{}", call.tool), &call.parameters))
+        .map(|f| DlpFindingSummary {
+            pattern_name: f.pattern_name,
+            location: f.location,
+        })
+        .collect()
 }
 
 // === Prometheus Metrics Endpoint ===

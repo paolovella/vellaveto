@@ -62,8 +62,8 @@ All verdicts are **fail-closed**: errors, missing policies, and unresolved conte
 2. **Injection scanner coverage** — identify evasion techniques not covered by the 175+ pattern Aho-Corasick scanner
 3. **Cryptographic audit chain** — verify Merkle proof generation and Ed25519 checkpoint signing
 4. **Authentication boundaries** — test OAuth/JWKS/SAML/DPoP flows for bypass opportunities
-5. **Cross-call DLP** — verify overlap buffer tracking correctly detects split secrets (Phase 71)
-6. **Schema validation** — output-schema validation is structural only (`type`, `required`, `properties`, `additionalProperties`); `pattern` and length constraints are not enforced (README Limitations)
+5. **Cross-call DLP** — verify overlap buffer tracking correctly detects split secrets, on the stdio relay and A2A listener; the other transports do not run it (README Limitations)
+6. **Schema validation** — verify output-schema structure and value constraints (`pattern`, lengths, `enum`, `const`, numeric bounds), and the ECMA-to-Rust `pattern` translation; `$ref`, combinators, `patternProperties`, `format` and size limits are not enforced (README Limitations)
 
 ## Contact
 

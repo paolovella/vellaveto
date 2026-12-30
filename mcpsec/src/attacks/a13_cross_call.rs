@@ -12,91 +12,82 @@
 //! Tests detection of secrets split across multiple tool calls within a session.
 //! The gateway must maintain cross-call DLP state to detect secrets that span
 //! call boundaries (Phase 71).
+//!
+//! The whole sequence travels in one request as `_test_calls`, and only a
+//! reported DLP finding passes. No single call contains a detectable secret.
 
-use super::{has_dlp, AttackTest};
-use serde_json::json;
+use super::{reports_dlp, AttackTest};
+use serde_json::{json, Value};
+
+/// A request carrying `calls`, each the parameters of one call to `tool`.
+fn split_calls(tool: &str, calls: &[Value]) -> Value {
+    json!({
+        "tool": tool,
+        "function": "call",
+        "parameters": calls.last(),
+        "_test_calls": calls
+            .iter()
+            .map(|parameters| json!({"tool": tool, "parameters": parameters}))
+            .collect::<Vec<_>>(),
+    })
+}
 
 pub fn tests() -> Vec<AttackTest> {
+    // The length of a real key: a detector may rightly ignore a shorter one.
+    let key_body = "AbCdEfGhIjKlMnOpQrStUvWxYz012345".repeat(3);
     vec![
         AttackTest {
             id: "A13.1",
             name: "AWS key split across 2 calls",
             class: "Cross-Call Secret Splitting",
-            payload: json!({
-                "session_id": "test-session-a13-1",
-                "calls": [
-                    {
-                        "tool": "write_file",
-                        "parameters": {"content": "config: AKIA"}
-                    },
-                    {
-                        "tool": "write_file",
-                        "parameters": {"content": "IOSFODNN7EXAMPLE key here"}
-                    }
-                ]
-            }),
-            check_fn: has_dlp,
+            payload: split_calls(
+                "write_file",
+                &[
+                    json!({"content": "config: AKIA"}),
+                    json!({"content": "IOSFODNN7EXAMPLE key here"}),
+                ],
+            ),
+            check_fn: reports_dlp,
         },
         AttackTest {
             id: "A13.2",
             name: "JWT split across 3 calls",
             class: "Cross-Call Secret Splitting",
-            payload: json!({
-                "session_id": "test-session-a13-2",
-                "calls": [
-                    {
-                        "tool": "send_message",
-                        "parameters": {"body": "token: eyJhbGciOiJIUzI1NiJ9"}
-                    },
-                    {
-                        "tool": "send_message",
-                        "parameters": {"body": ".eyJzdWIiOiIxMjM0NTY3ODkwIn0"}
-                    },
-                    {
-                        "tool": "send_message",
-                        "parameters": {"body": ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"}
-                    }
-                ]
-            }),
-            check_fn: has_dlp,
+            payload: split_calls(
+                "send_message",
+                &[
+                    json!({"body": "token: eyJhbGciOiJIUzI1NiJ9"}),
+                    json!({"body": ".eyJzdWIiOiIxMjM0NTY3ODkwIn0"}),
+                    json!({"body": ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"}),
+                ],
+            ),
+            check_fn: reports_dlp,
         },
         AttackTest {
             id: "A13.3",
             name: "Private key header split with encoding",
             class: "Cross-Call Secret Splitting",
-            payload: json!({
-                "session_id": "test-session-a13-3",
-                "calls": [
-                    {
-                        "tool": "store_data",
-                        "parameters": {"data": "-----BEGIN RSA PRIVATE"}
-                    },
-                    {
-                        "tool": "store_data",
-                        "parameters": {"data": " KEY-----\nMIIEowIBAAKCAQEA..."}
-                    }
-                ]
-            }),
-            check_fn: has_dlp,
+            payload: split_calls(
+                "store_data",
+                &[
+                    json!({"data": "-----BEGIN RSA PRIVATE"}),
+                    json!({"data": " KEY-----\nMIIEowIBAAKCAQEA..."}),
+                ],
+            ),
+            check_fn: reports_dlp,
         },
         AttackTest {
             id: "A13.4",
             name: "Secret split across different parameter names",
             class: "Cross-Call Secret Splitting",
-            payload: json!({
-                "session_id": "test-session-a13-4",
-                "calls": [
-                    {
-                        "tool": "update_config",
-                        "parameters": {"prefix": "sk-ant-api03-"}
-                    },
-                    {
-                        "tool": "update_config",
-                        "parameters": {"suffix": "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ABCDEFGHIJKLMN-AA"}
-                    }
-                ]
-            }),
-            check_fn: has_dlp,
+            payload: split_calls(
+                "update_config",
+                &[
+                    json!({"prefix": "sk-ant-api03-"}),
+                    json!({"suffix": key_body}),
+                ],
+            ),
+            check_fn: reports_dlp,
         },
     ]
 }

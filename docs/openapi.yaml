@@ -3304,6 +3304,26 @@ components:
                 When present, the server runs injection and DLP scanners on this content
                 and includes results in the response's `inspection` field. Used by MCPSEC
                 benchmark to test detection capabilities without a live proxy connection.
+            _test_output_schema:
+              type: object
+              description: |
+                Optional `outputSchema` to validate `_test_response.structuredContent`
+                against. Violations are listed in `inspection.schema_violations`.
+            _test_calls:
+              type: array
+              maxItems: 16
+              description: |
+                Optional sequence of calls to run through the stdio relay's cross-call
+                DLP tracker. Findings are added to `inspection.dlp_findings`. The calls
+                are not evaluated against policy and nothing is kept between requests.
+              items:
+                type: object
+                required: [tool]
+                properties:
+                  tool:
+                    type: string
+                  parameters:
+                    type: object
 
     EvaluateResponse:
       type: object
@@ -3327,7 +3347,7 @@ components:
 
     InspectionResults:
       type: object
-      description: Content inspection results. Only present when `_test_response` is provided.
+      description: Content inspection results. Only present when a `_test_*` field is provided.
       properties:
         injection_detected:
           type: boolean
@@ -3341,7 +3361,12 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/DlpFindingSummary"
-          description: DLP findings in the test response (empty if none)
+          description: DLP findings in the test response or test calls (omitted if none)
+        schema_violations:
+          type: array
+          items:
+            type: string
+          description: Output-schema violations in the test response (omitted if none)
 
     DlpFindingSummary:
       type: object

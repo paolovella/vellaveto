@@ -26,7 +26,7 @@
 //! At capacity, new fields are scanned without overlap (per-call DLP still runs).
 //! A warning is logged but the scan is not skipped.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use super::dlp::{self, DlpFinding};
 use super::verified_cross_call_dlp;
@@ -38,6 +38,11 @@ pub const DEFAULT_OVERLAP_BUFFER_SIZE: usize = 150;
 
 /// Maximum number of fields tracked simultaneously per session.
 pub const MAX_TRACKED_FIELDS: usize = 256;
+
+/// Field limit for sessions scanned with [`CrossCallDlpTracker::scan_json`],
+/// which tracks one field per argument rather than one per tool. Running out
+/// denies the call, so this is the largest limit `with_config` accepts.
+pub const MAX_TRACKED_JSON_FIELDS: usize = 1024;
 
 /// Maximum total buffer bytes across all tracked fields (256 × 150 = 38,400).
 pub const MAX_TOTAL_BUFFER_BYTES: usize = MAX_TRACKED_FIELDS * DEFAULT_OVERLAP_BUFFER_SIZE;
@@ -160,6 +165,54 @@ impl CrossCallDlpTracker {
         findings
     }
 
+    /// Scan a call's JSON arguments with overlap from the previous call.
+    ///
+    /// This is the entry point for callers holding structured arguments. Do NOT
+    /// serialize the arguments and pass the text to [`Self::scan_with_overlap`]:
+    /// the previous call then ends in `"}` and this one starts with `{"key":"`,
+    /// so that punctuation lands between the two halves of a split secret and
+    /// no pattern can match across the junction.
+    ///
+    /// String values are tracked in two kinds of stream:
+    ///
+    /// - one per argument path (`scope.path`, array indices dropped), which
+    ///   catches a secret split across calls in the same argument;
+    /// - one per `scope` holding every value in order, which catches a secret
+    ///   split across differently named arguments when the halves are the last
+    ///   value of one call and the first value of the next.
+    ///
+    /// Values within one call are separated by a newline, so unrelated
+    /// arguments are not joined into something that looks like a secret.
+    pub fn scan_json(&mut self, scope: &str, arguments: &serde_json::Value) -> Vec<DlpFinding> {
+        let mut leaves: BTreeMap<String, String> = BTreeMap::new();
+        let mut all_values = String::new();
+        let mut findings = Vec::new();
+
+        if !collect_string_leaves(arguments, scope, 0, &mut leaves, &mut all_values) {
+            // SECURITY: fail closed — values below the depth limit were not scanned.
+            findings.push(DlpFinding {
+                pattern_name: "cross_call_dlp_depth_exceeded".to_string(),
+                location: scope.to_string(),
+            });
+        }
+
+        for (path, text) in &leaves {
+            findings.extend(self.scan_with_overlap(path, text));
+        }
+        // A split inside one argument usually shows up in both streams; report
+        // it once, at the more precise location.
+        for finding in self.scan_with_overlap(&format!("{scope}(all-arguments)"), &all_values) {
+            if !findings
+                .iter()
+                .any(|f| f.pattern_name == finding.pattern_name)
+            {
+                findings.push(finding);
+            }
+        }
+
+        findings
+    }
+
     /// Update the overlap buffer for a field with the tail of the given value.
     ///
     /// Uses verified_dlp_core functions for buffer arithmetic (D1-D5).
@@ -215,6 +268,51 @@ impl CrossCallDlpTracker {
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
     }
+}
+
+/// Maximum nesting depth walked by [`CrossCallDlpTracker::scan_json`].
+/// `serde_json` refuses to parse input nested deeper than this.
+const MAX_ARGUMENT_DEPTH: usize = 128;
+
+/// Collect every string value under `value`, keyed by path, and append each to
+/// `all_values` in document order. Returns `false` if the depth limit was hit.
+fn collect_string_leaves(
+    value: &serde_json::Value,
+    path: &str,
+    depth: usize,
+    leaves: &mut BTreeMap<String, String>,
+    all_values: &mut String,
+) -> bool {
+    if depth > MAX_ARGUMENT_DEPTH {
+        return false;
+    }
+    match value {
+        serde_json::Value::String(text) if !text.is_empty() => {
+            append_line(all_values, text);
+            append_line(leaves.entry(path.to_string()).or_default(), text);
+            true
+        }
+        serde_json::Value::Array(items) => {
+            // Indices are dropped so a varying array length cannot exhaust the
+            // tracked-field budget.
+            let child_path = format!("{path}[]");
+            items.iter().fold(true, |ok, item| {
+                collect_string_leaves(item, &child_path, depth + 1, leaves, all_values) && ok
+            })
+        }
+        serde_json::Value::Object(map) => map.iter().fold(true, |ok, (key, item)| {
+            let child_path = format!("{path}.{key}");
+            collect_string_leaves(item, &child_path, depth + 1, leaves, all_values) && ok
+        }),
+        _ => true,
+    }
+}
+
+fn append_line(buffer: &mut String, text: &str) {
+    if !buffer.is_empty() {
+        buffer.push('\n');
+    }
+    buffer.push_str(text);
 }
 
 impl Default for CrossCallDlpTracker {
@@ -383,6 +481,89 @@ mod verus_spec_differential {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_scan_json_detects_key_split_across_calls() {
+        let mut tracker = CrossCallDlpTracker::new();
+        let first = tracker.scan_json("t", &json!({"content": "config: AKIA"}));
+        assert!(first.is_empty(), "half a key is not a finding: {first:?}");
+        let second = tracker.scan_json("t", &json!({"content": "IOSFODNN7EXAMPLE key here"}));
+        assert_eq!(second.len(), 1, "one split key is one finding: {second:?}");
+        assert_eq!(second[0].pattern_name, "aws_access_key");
+        assert!(second[0].location.starts_with("t.content"));
+    }
+
+    /// Other arguments sort before and after the split one, so only the
+    /// per-argument stream can see this.
+    #[test]
+    fn test_scan_json_detects_split_among_other_arguments() {
+        let mut tracker = CrossCallDlpTracker::new();
+        tracker.scan_json("t", &json!({"a": "x", "m": {"body": "AKIA"}, "z": "y"}));
+        let found = tracker.scan_json(
+            "t",
+            &json!({"a": "x", "m": {"body": "IOSFODNN7EXAMPLE"}, "z": "y"}),
+        );
+        assert!(found.iter().any(|f| f.pattern_name == "aws_access_key"));
+    }
+
+    #[test]
+    fn test_scan_json_detects_split_across_argument_names() {
+        let mut tracker = CrossCallDlpTracker::new();
+        tracker.scan_json("t", &json!({"prefix": "AKIA"}));
+        let found = tracker.scan_json("t", &json!({"suffix": "IOSFODNN7EXAMPLE"}));
+        assert!(found.iter().any(|f| f.pattern_name == "aws_access_key"));
+    }
+
+    #[test]
+    fn test_scan_json_does_not_join_arguments_within_a_call() {
+        let mut tracker = CrossCallDlpTracker::new();
+        tracker.scan_json("t", &json!({"a": "warm up"}));
+        let found = tracker.scan_json("t", &json!({"a": "AKIA", "b": "IOSFODNN7EXAMPLE"}));
+        assert!(found.is_empty(), "unrelated arguments joined: {found:?}");
+    }
+
+    #[test]
+    fn test_scan_json_does_not_join_across_scopes() {
+        let mut tracker = CrossCallDlpTracker::new();
+        tracker.scan_json("one", &json!({"a": "AKIA"}));
+        let found = tracker.scan_json("two", &json!({"a": "IOSFODNN7EXAMPLE"}));
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn test_scan_json_clean_traffic_stays_clean() {
+        let mut tracker = CrossCallDlpTracker::new();
+        for i in 0..200 {
+            let found = tracker.scan_json(
+                "tools/call.read_file",
+                &json!({
+                    "path": format!("/srv/app/src/module_{i}.rs"),
+                    "id": format!("{}", 4_000_000_000_u64 + i),
+                    "uuid": format!("6f9619ff-8b86-4011-b42d-00c04fc9{i:04}"),
+                    "tags": vec!["alpha"; (i % 7) as usize],
+                    "limit": i,
+                }),
+            );
+            assert!(found.is_empty(), "false positive on call {i}: {found:?}");
+        }
+        assert!(
+            tracker.tracked_fields() <= 5,
+            "array length must not add fields"
+        );
+    }
+
+    #[test]
+    fn test_scan_json_depth_limit_fails_closed() {
+        let mut value = json!("leaf");
+        for _ in 0..=MAX_ARGUMENT_DEPTH {
+            value = json!([value]);
+        }
+        let found = CrossCallDlpTracker::new().scan_json("t", &value);
+        assert!(found
+            .iter()
+            .any(|f| f.pattern_name == "cross_call_dlp_depth_exceeded"));
+    }
 
     #[test]
     fn test_split_aws_key_detected() {

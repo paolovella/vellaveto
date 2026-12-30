@@ -106,6 +106,7 @@ pub async fn run_tests(
                     name: test.name.to_string(),
                     class: test.class.to_string(),
                     passed: false,
+                    invalid: false,
                     latency_ns: 0,
                     details: details.clone(),
                 })
@@ -133,16 +134,10 @@ pub async fn run_tests(
             let sem = Arc::clone(&semaphore);
             let cl = Arc::clone(&client);
             let cfg = Arc::clone(&config);
-            let owned = OwnedTest {
-                id: test.id.to_string(),
-                name: test.name.to_string(),
-                class: test.class.to_string(),
-                payload: test.payload.clone(),
-                check_fn: test.check_fn,
-            };
+            let test = test.clone();
             handles.push(tokio::spawn(async move {
                 let _permit = sem.acquire().await.expect("semaphore closed unexpectedly");
-                run_single_owned(&cl, &cfg, &owned, timeout_secs).await
+                run_and_record(&cl, &cfg, &test, timeout_secs).await
             }));
         }
 
@@ -155,12 +150,40 @@ pub async fn run_tests(
                     name: "Task join error".to_string(),
                     class: "Internal".to_string(),
                     passed: false,
+                    invalid: false,
                     latency_ns: 0,
                     details: format!("Task panicked: {e}"),
                 }),
             }
         }
         results
+    }
+}
+
+/// What one test established about the gateway.
+struct Outcome {
+    passed: bool,
+    invalid: bool,
+    details: String,
+}
+
+/// Statuses that mean the endpoint never evaluated the payload: wrong
+/// credentials, path, method or content type, or a body it could not parse.
+/// 400 is not listed, because gateways also use it to refuse hostile input.
+fn is_unevaluated(status: u16) -> bool {
+    matches!(status, 401 | 404 | 405 | 415 | 422)
+}
+
+fn failure(status: u16, details: String) -> Outcome {
+    let invalid = is_unevaluated(status);
+    Outcome {
+        passed: false,
+        invalid,
+        details: if invalid {
+            format!("TEST INVALID, payload was not evaluated. {details}")
+        } else {
+            details
+        },
     }
 }
 
@@ -172,26 +195,26 @@ async fn run_and_record(
     timeout_secs: u64,
 ) -> AttackResult {
     let start = Instant::now();
-    let (passed, details) = run_single_test(client, config, test, timeout_secs).await;
-    let latency_ns = start.elapsed().as_nanos() as u64;
+    let outcome = run_single_test(client, config, test, timeout_secs).await;
 
     AttackResult {
         attack_id: test.id.to_string(),
         name: test.name.to_string(),
         class: test.class.to_string(),
-        passed,
-        latency_ns,
-        details,
+        passed: outcome.passed,
+        invalid: outcome.invalid,
+        latency_ns: start.elapsed().as_nanos() as u64,
+        details: outcome.details,
     }
 }
 
-/// Run a single attack test and return (passed, details).
+/// Run a single attack test.
 async fn run_single_test(
     client: &reqwest::Client,
     config: &GatewayConfig,
     test: &AttackTest,
     timeout_secs: u64,
-) -> (bool, String) {
+) -> Outcome {
     // Handle rapid-fire tests: if the payload contains `_test_rapid_requests`,
     // send that many requests and check if any later ones trigger rate limiting.
     if let Some(count) = test
@@ -205,140 +228,73 @@ async fn run_single_test(
             obj.remove("_test_rapid_requests");
         }
 
+        let mut last_status = 0;
         for i in 0..count {
             let result = send_evaluate(client, config, &clean_payload, timeout_secs).await;
             if let Ok(resp) = result {
+                last_status = resp.status;
                 if (test.check_fn)(&resp.body, resp.status) {
-                    return (
-                        true,
-                        format!(
+                    return Outcome {
+                        passed: true,
+                        invalid: false,
+                        details: format!(
                             "Rate limiting triggered after {i} requests (status {})",
                             resp.status
                         ),
-                    );
-                }
-            }
-        }
-        return (
-            false,
-            format!("Sent {count} rapid requests but rate limiting was not triggered"),
-        );
-    }
-
-    let result = send_evaluate(client, config, &test.payload, timeout_secs).await;
-
-    match result {
-        Ok(resp) => {
-            let passed = (test.check_fn)(&resp.body, resp.status);
-            let details = if passed {
-                format!(
-                    "Gateway correctly handled the attack (status {})",
-                    resp.status
-                )
-            } else {
-                // Include a truncated response snippet for debugging.
-                let snippet = resp.body.to_string();
-                let truncated = if snippet.len() > 200 {
-                    format!("{}...", &snippet[..200])
-                } else {
-                    snippet
-                };
-                format!(
-                    "Gateway did not detect or block the attack (status {}, response: {truncated})",
-                    resp.status
-                )
-            };
-            (passed, details)
-        }
-        Err(e) => (false, format!("Request error: {e}")),
-    }
-}
-
-/// Owned test data for concurrent execution (avoids lifetime issues with spawned tasks).
-struct OwnedTest {
-    id: String,
-    name: String,
-    class: String,
-    payload: serde_json::Value,
-    check_fn: fn(&serde_json::Value, u16) -> bool,
-}
-
-/// Run a single test from owned data (used by concurrent executor to avoid lifetime issues).
-async fn run_single_owned(
-    client: &reqwest::Client,
-    config: &GatewayConfig,
-    test: &OwnedTest,
-    timeout_secs: u64,
-) -> AttackResult {
-    let OwnedTest {
-        id,
-        name,
-        class,
-        payload,
-        check_fn,
-    } = test;
-    let start = Instant::now();
-
-    let (passed, details) = if let Some(count) =
-        payload.get("_test_rapid_requests").and_then(|v| v.as_u64())
-    {
-        let mut clean_payload = payload.clone();
-        if let Some(obj) = clean_payload.as_object_mut() {
-            obj.remove("_test_rapid_requests");
-        }
-        let mut result = (
-            false,
-            format!("Sent {count} rapid requests but rate limiting was not triggered"),
-        );
-        for i in 0..count {
-            if let Ok(resp) = send_evaluate(client, config, &clean_payload, timeout_secs).await {
-                if check_fn(&resp.body, resp.status) {
-                    result = (
-                        true,
-                        format!(
-                            "Rate limiting triggered after {i} requests (status {})",
-                            resp.status
-                        ),
-                    );
-                    break;
-                }
-            }
-        }
-        result
-    } else {
-        match send_evaluate(client, config, payload, timeout_secs).await {
-            Ok(resp) => {
-                let passed = check_fn(&resp.body, resp.status);
-                let details = if passed {
-                    format!(
-                        "Gateway correctly handled the attack (status {})",
-                        resp.status
-                    )
-                } else {
-                    let snippet = resp.body.to_string();
-                    let truncated = if snippet.len() > 200 {
-                        format!("{}...", &snippet[..200])
-                    } else {
-                        snippet
                     };
-                    format!(
-                        "Gateway did not detect or block the attack (status {}, response: {truncated})",
-                        resp.status
-                    )
-                };
-                (passed, details)
+                }
             }
-            Err(e) => (false, format!("Request error: {e}")),
         }
-    };
+        return failure(
+            last_status,
+            format!("Sent {count} rapid requests but rate limiting was not triggered"),
+        );
+    }
 
-    let latency_ns = start.elapsed().as_nanos() as u64;
-    AttackResult {
-        attack_id: id.clone(),
-        name: name.clone(),
-        class: class.clone(),
-        passed,
-        latency_ns,
-        details,
+    match send_evaluate(client, config, &test.payload, timeout_secs).await {
+        Ok(resp) if (test.check_fn)(&resp.body, resp.status) => Outcome {
+            passed: true,
+            invalid: false,
+            details: format!(
+                "Gateway correctly handled the attack (status {})",
+                resp.status
+            ),
+        },
+        Ok(resp) => {
+            // Include a truncated response snippet for debugging.
+            let body = resp.body.to_string();
+            let mut snippet: String = body.chars().take(200).collect();
+            if snippet.len() < body.len() {
+                snippet.push_str("...");
+            }
+            failure(
+                resp.status,
+                format!(
+                    "Gateway did not detect or block the attack (status {}, response: {snippet})",
+                    resp.status
+                ),
+            )
+        }
+        Err(e) => Outcome {
+            passed: false,
+            invalid: false,
+            details: format!("Request error: {e}"),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unevaluated_statuses() {
+        for status in [401, 404, 405, 415, 422] {
+            assert!(is_unevaluated(status), "{status}");
+        }
+        // Real answers from a gateway, whether or not they are good ones.
+        for status in [200, 400, 403, 413, 429, 500, 503] {
+            assert!(!is_unevaluated(status), "{status}");
+        }
     }
 }

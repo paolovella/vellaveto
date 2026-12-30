@@ -175,6 +175,7 @@ mod tests {
                 name: name.to_string(),
                 class: class.to_string(),
                 passed: *passed,
+                invalid: false,
                 latency_ns: 0,
                 details: String::new(),
             })

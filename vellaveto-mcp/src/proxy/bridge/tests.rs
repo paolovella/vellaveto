@@ -2777,3 +2777,62 @@ async fn denial_of_wallet_denied_opaquely_when_gate_on() {
         denial.expect("exceeding the per-minute ceiling must produce a denial once the gate is on");
     assert_denied_opaquely(&to_agent, &to_child, &["wallet", "rate", "spike", "token"]);
 }
+
+// ── Cross-call DLP through the handler ──────────────────────────────────────
+//
+// The tracker's own tests pass it raw strings. The relay used to pass it
+// serialized arguments, whose JSON punctuation separated the two halves of a
+// split secret, so the feature never fired in production while those tests
+// stayed green. These drive the handler.
+
+fn cross_call_state() -> super::relay::RelayState {
+    let mut state = super::relay::RelayState::new(std::collections::HashSet::new());
+    state.enable_cross_call_dlp();
+    state
+}
+
+#[tokio::test]
+async fn cross_call_dlp_denies_key_split_across_two_tool_calls() {
+    let (bridge, _tmp) = detection_bridge();
+    let mut state = cross_call_state();
+
+    let (to_agent, to_child) = run_call_on_state(
+        &bridge,
+        "write_file",
+        json!({"content": "config: AKIA"}),
+        &mut state,
+    )
+    .await;
+    assert!(to_agent.is_empty(), "half a key must not be denied");
+    assert!(!to_child.is_empty());
+
+    let (to_agent, to_child) = run_call_on_state(
+        &bridge,
+        "write_file",
+        json!({"content": "IOSFODNN7EXAMPLE key here"}),
+        &mut state,
+    )
+    .await;
+    assert!(
+        to_child.is_empty(),
+        "the call completing a split secret must not reach the server"
+    );
+    assert_denied_opaquely(&to_agent, &to_child, &["aws", "cross-call", "AKIA"]);
+}
+
+#[tokio::test]
+async fn cross_call_dlp_forwards_ordinary_sequences() {
+    let (bridge, _tmp) = detection_bridge();
+    let mut state = cross_call_state();
+    for i in 0..20 {
+        let (to_agent, to_child) = run_call_on_state(
+            &bridge,
+            "write_file",
+            json!({"path": format!("/tmp/f{i}"), "content": "an ordinary line of text"}),
+            &mut state,
+        )
+        .await;
+        assert!(to_agent.is_empty(), "call {i} was denied");
+        assert!(!to_child.is_empty());
+    }
+}
