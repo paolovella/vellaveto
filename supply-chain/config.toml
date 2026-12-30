@@ -726,7 +726,7 @@ version = "0.1.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.fips204]]
-version = "0.5.1"
+version = "0.5.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.fixedbitset]]
