@@ -71,6 +71,7 @@ pub mod rekor;
 pub mod reputation;
 pub mod rug_pull;
 pub mod sampling_detector;
+mod schema_constraints;
 pub mod schema_poisoning;
 pub mod secret_substitution;
 pub mod security_context_mint;

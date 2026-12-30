@@ -3433,7 +3433,6 @@ impl McpGrpcService {
 
         // SECURITY (FIND-R53-GRPC-004): Output schema validation.
         // Parity with WS handler (websocket/mod.rs:2327-2370).
-        let mut schema_violation_found = false;
         if let Some(method) = json_req.get("method").and_then(|m| m.as_str()) {
             if method == "tools/call" {
                 let tool_name = json_req
@@ -3441,14 +3440,15 @@ impl McpGrpcService {
                     .and_then(|p| p.get("name"))
                     .and_then(|n| n.as_str())
                     .unwrap_or("");
-                if !tool_name.is_empty() {
+                // The schema describes `result.structuredContent`, not the envelope.
+                let structured = response_json.pointer("/result/structuredContent");
+                if let (false, Some(structured)) = (tool_name.is_empty(), structured) {
                     match self
                         .state
                         .output_schema_registry
-                        .validate(tool_name, &response_json)
+                        .validate(tool_name, structured)
                     {
                         ValidationResult::Invalid { violations } => {
-                            schema_violation_found = true;
                             tracing::warn!(
                                 "SECURITY: gRPC output schema violation for tool '{}': {:?}",
                                 tool_name,
@@ -3472,7 +3472,7 @@ impl McpGrpcService {
                                 ),
                             };
                             let schema_security_context =
-                                output_schema_violation_security_context(Some(tool_name), false);
+                                output_schema_violation_security_context(Some(tool_name), true);
                             let envelope = build_secondary_acis_envelope_with_security_context(
                                 &action,
                                 &schema_verdict,
@@ -3508,6 +3508,11 @@ impl McpGrpcService {
                                     );
                                 }
                             }
+                            return make_proto_error_response(
+                                proto_req,
+                                -32001,
+                                "Response blocked: output schema validation failed",
+                            );
                         }
                         ValidationResult::Valid => {
                             tracing::debug!(
@@ -3523,9 +3528,9 @@ impl McpGrpcService {
 
         // SECURITY (FIND-R55-GRPC-002, FIND-R77-003): Record response for memory poisoning
         // tracking. Parity with HTTP handler (inspection.rs:638-641). Skip recording when
-        // injection, DLP, or schema violation detected (even in log-only mode) to avoid
-        // poisoning the tracker with tainted data.
-        if !injection_found && !dlp_found && !schema_violation_found {
+        // injection or DLP detected (even in log-only mode) to avoid poisoning the
+        // tracker with tainted data. A schema violation has already returned above.
+        if !injection_found && !dlp_found {
             if let Some(mut session) = self.state.sessions.get_mut(session_id) {
                 session.memory_tracker.record_response(&response_json);
             }
